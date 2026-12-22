@@ -56,6 +56,12 @@ typedef ARISR_UINT32	ARISR_ERR;
 #define kARISR_ERR_BUFFER_OVERFLOW         (ARISR_ERR)10
 #define kARISR_ERR_NULL_ORIGIN             (ARISR_ERR)11
 #define kARISR_ERR_NULL_DESTINATION        (ARISR_ERR)12
+#define kARISR_ERR_TRUNCATED               (ARISR_ERR)13
+#define kARISR_ERR_BAD_VERSION             (ARISR_ERR)14
+#define kARISR_ERR_AUTH                    (ARISR_ERR)15
+#define kARISR_ERR_REPLAY                  (ARISR_ERR)16
+#define kARISR_ERR_NO_RESOURCES            (ARISR_ERR)17
+#define kARISR_ERR_ROLE                    (ARISR_ERR)18
 
 /******************************************************************************/
 
@@ -73,7 +79,13 @@ static const char *ARISR_ERR_NAMES[] __attribute__((unused)) = {
     "kARISR_ERR_NOT_SAME_END",
     "kARISR_ERR_BUFFER_OVERFLOW",
     "kARISR_ERR_NULL_ORIGIN",
-    "kARISR_ERR_NULL_DESTINATION"
+    "kARISR_ERR_NULL_DESTINATION",
+    "kARISR_ERR_TRUNCATED",
+    "kARISR_ERR_BAD_VERSION",
+    "kARISR_ERR_AUTH",
+    "kARISR_ERR_REPLAY",
+    "kARISR_ERR_NO_RESOURCES",
+    "kARISR_ERR_ROLE"
 };
 
 #endif

@@ -204,6 +204,13 @@ ARISR_ERR ARISR_aes_data_decrypt(const ARISR_AES128_KEY key,
     // Calculate actual data length without padding
     original_len = input_len - pad;
 
+    // A block made only of padding: realloc(ptr, 0) may free the buffer
+    if (original_len == 0) {
+        *output = decrypted_data;
+        *output_len = 0;
+        return kARISR_OK;
+    }
+
     // Optimize memory usage by resizing the buffer
     resized = realloc(decrypted_data, original_len);
     if (!resized) {

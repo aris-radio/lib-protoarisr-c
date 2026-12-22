@@ -34,7 +34,6 @@
 #include "lib_arisr_comm.h"
 #include "lib_arisr_err.h"
 #include "lib_arisr_crypt.h"
-#include "lib_arisr.h"
 
 /**
  * @brief Cleans (resets) the raw chunk buffer, freeing any allocated memory.
@@ -90,6 +89,24 @@ ARISR_UINT8 ARISR_proto_ctrl_getField(const ARISR_UINT8 *ctrl, ARISR_UINT32 mask
  * @return kARISR_OK if set correctly.
  */
 ARISR_ERR ARISR_proto_ctrl_setField(ARISR_UINT8 *ctrl, ARISR_UINT8 data, ARISR_UINT8 shift);
+
+/**
+ * @brief Checks that a received buffer is long enough for the frame its header announces.
+ *
+ * @param data Received bytes.
+ * @param length Number of received bytes.
+ * @param frame_length [out, optional] Total frame size announced by the header.
+ * @return kARISR_OK or kARISR_ERR_TRUNCATED.
+ */
+ARISR_ERR ARISR_proto_check_length(const ARISR_UINT8 *data, ARISR_UINT32 length, ARISR_UINT32 *frame_length);
+
+/**
+ * @brief Same as ARISR_proto_parse, but never reads past `length`.
+ *
+ * @note Always use this one with data that comes from the radio: ARISR_proto_parse
+ *       trusts the sizes written in the header.
+ */
+ARISR_ERR ARISR_proto_parse_n(ARISR_CHUNK *buffer, const ARISR_UINT8 *data, ARISR_UINT32 length, const ARISR_AES128_KEY key, ARISR_UINT8 *id);
 
 /**
  * @brief Receives and parses raw data into an ARISR_CHUNK structure.
@@ -149,6 +166,11 @@ ARISR_ERR ARISR_proto_build(ARISR_UINT8 **buffer, ARISR_UINT32 *length, ARISR_CH
  * @note If any other error is returned, the buffer is not allocated.
  */
 ARISR_ERR ARISR_proto_recv(ARISR_CHUNK_RAW *buffer, const ARISR_UINT8 *data, const ARISR_AES128_KEY key, ARISR_UINT8 *id);
+
+/**
+ * @brief Same as ARISR_proto_recv, but never reads past `length`.
+ */
+ARISR_ERR ARISR_proto_recv_n(ARISR_CHUNK_RAW *buffer, const ARISR_UINT8 *data, ARISR_UINT32 length, const ARISR_AES128_KEY key, ARISR_UINT8 *id);
 
 /**
  * @brief Unpack and decrypt ARISR_CHUNK_RAW into an ARISR_CHUNK structure.

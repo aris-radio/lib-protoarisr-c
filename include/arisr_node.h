@@ -1,0 +1,217 @@
+/*
+ * Copyright (C) 2025-2026 - ARIS Alliance
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+/**
+ * @file arisr_node.h
+ * @brief ARISR network layer: discovery, routing, reliable delivery, roles.
+ *
+ * Portable and free of dynamic memory. The caller owns the clock and the radio:
+ *
+ *   - call arisr_node_rx() with every received LoRa packet,
+ *   - call arisr_node_tx_done() when a packet handed to ops.radio_send() left the antenna,
+ *   - call arisr_node_poll() at least when the time it returned has elapsed.
+ *
+ * Nothing here is reentrant: call everything from the same context, never from an ISR.
+ */
+#ifndef ARISR_NODE_H
+#define ARISR_NODE_H
+
+#include "arisr_frame.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Memory footprint. The defaults fit an STM32F103C8 (20 KB of RAM). */
+#ifndef ARISR_MAX_NETS
+#define ARISR_MAX_NETS   2
+#endif
+#ifndef ARISR_MAX_PEERS
+#define ARISR_MAX_PEERS  24
+#endif
+#ifndef ARISR_MAX_MSG
+#define ARISR_MAX_MSG    2048
+#endif
+#ifndef ARISR_TX_SLOTS
+#define ARISR_TX_SLOTS   2
+#endif
+#ifndef ARISR_RX_SLOTS
+#define ARISR_RX_SLOTS   2
+#endif
+#ifndef ARISR_AIRQ
+#define ARISR_AIRQ       6
+#endif
+#ifndef ARISR_SEEN
+#define ARISR_SEEN       48
+#endif
+
+#define ARISR_TTL_DEFAULT  7
+#define ARISR_METRIC_INF   64
+#define ARISR_MAX_ATTEMPTS 6
+#define ARISR_MAX_DESTS    (1 + ARISR_MAX_EXTRA)
+
+typedef enum {
+    ARISR_ROLE_NODE,           /* active: origin, destination and, if cfg.relay, relay */
+    ARISR_ROLE_RELAY,          /* passive: routes and forwards, never originates user data */
+    ARISR_ROLE_REPEATER,       /* passive: repeats valid chunks of its network, no routing, no key use */
+    ARISR_ROLE_COURIER         /* active node that also moves messages between its two networks */
+} arisr_role_t;
+
+typedef struct {
+    uint8_t id[4];
+    uint8_t key[16];
+    bool    is_public;         /* no key: clear text, only CRC */
+} arisr_net_cfg_t;
+
+typedef struct {
+    uint8_t  mac[6];
+    arisr_role_t role;
+    bool     relay;            /* active nodes: also forward other nodes' chunks */
+    bool     accept_legacy;    /* deliver v1/v2 chunks (unauthenticated!) */
+    uint8_t  n_nets;
+    arisr_net_cfg_t nets[ARISR_MAX_NETS];
+    int32_t  lat_e7, lon_e7;   /* 0,0 = unknown */
+    uint32_t hello_ms;         /* 0 = 60 s */
+    uint8_t  sf, cr;
+    uint32_t bw_hz;
+    uint16_t duty_permille;    /* 0 or 1000 = unlimited */
+} arisr_node_cfg_t;
+
+typedef struct {
+    uint8_t  net;              /* index in cfg.nets */
+    uint8_t  origin[6], dest[6];
+    uint8_t  origin_net[4];    /* differs from the local network if a courier brought it */
+    bool     authenticated;
+    uint8_t  hops;
+    const uint8_t *data;
+    uint16_t len;
+} arisr_msg_t;
+
+typedef enum {
+    ARISR_EVT_TX, ARISR_EVT_RX, ARISR_EVT_DROP, ARISR_EVT_FORWARD, ARISR_EVT_DELIVERED,
+    ARISR_EVT_ACKED, ARISR_EVT_RETRY, ARISR_EVT_SENT, ARISR_EVT_FAILED, ARISR_EVT_PEER, ARISR_EVT_ROUTE,
+    ARISR_EVT_COURIER
+} arisr_evt_type_t;
+
+typedef struct {
+    arisr_evt_type_t type;
+    ARISR_ERR err;             /* DROP / FAILED: reason */
+    uint8_t   net;
+    int       handle;          /* SENT / FAILED: value returned by the send function */
+    uint8_t   mac[6];          /* peer concerned */
+    const arisr_frame_t *frame;/* may be NULL */
+} arisr_evt_t;
+
+typedef struct {
+    bool     (*radio_send)(void *ctx, uint8_t net, const uint8_t *buf, size_t len);
+    bool     (*channel_busy)(void *ctx, uint8_t net);                /* optional: CAD */
+    uint32_t (*random)(void *ctx);
+    /* Must persist `limit` before returning true. Frame counters below it may then be used.
+     * On boot pass the persisted value as `counter`: a counter is never used twice. */
+    bool     (*reserve_counters)(void *ctx, uint32_t limit);
+    void     (*on_message)(void *ctx, const arisr_msg_t *msg);
+    void     (*on_event)(void *ctx, const arisr_evt_t *evt);         /* optional */
+} arisr_ops_t;
+
+typedef struct {
+    bool     used, neighbour, authenticated;
+    uint8_t  net, role, metric, seqno;
+    uint8_t  mac[6], next[6];
+    int8_t   snr;
+    int16_t  rssi;
+    int32_t  lat_e7, lon_e7;
+    uint32_t heard, route_until;
+    uint32_t srtt, rttvar;     /* 0 = no sample yet */
+    uint32_t ctr_top;          /* replay window */
+    uint64_t ctr_mask;
+} arisr_peer_t;
+
+typedef struct {
+    bool     used, courier, ack_req, urgent, broadcast;
+    uint8_t  state, net, id, seq, n_dest, attempt, acked;
+    uint8_t  dest[ARISR_MAX_DESTS][6];
+    uint16_t acked_mask, len;
+    int      handle;
+    uint32_t counter, sent_at, deadline;
+    uint8_t  data[ARISR_MAX_MSG];
+} arisr_tx_t;
+
+typedef struct {
+    bool     used;
+    uint8_t  net, id, opt, last;
+    uint8_t  origin[6], dest[6];
+    uint16_t chunk, len;
+    uint64_t have;
+    uint32_t touched;
+    uint8_t  data[ARISR_MAX_MSG];
+} arisr_rx_t;
+
+typedef struct {
+    bool     used, flood;
+    uint8_t  net, dups;
+    int8_t   tx_slot;          /* message slot waiting for this chunk, -1 if none */
+    uint16_t len;
+    uint32_t at, seen;
+    uint8_t  buf[ARISR_MTU];
+} arisr_air_t;
+
+typedef struct {
+    uint32_t tx, rx, forwarded, delivered, retries, failed, dropped, foreign, auth_fail, replay, airtime_ms;
+} arisr_stats_t;
+
+typedef struct {
+    arisr_node_cfg_t cfg;
+    const arisr_ops_t *ops;
+    void *ctx;
+    arisr_net_t  nets[ARISR_MAX_NETS];
+    arisr_peer_t peers[ARISR_MAX_PEERS];
+    arisr_tx_t   tx[ARISR_TX_SLOTS];
+    arisr_rx_t   rx[ARISR_RX_SLOTS];
+    arisr_air_t  air[ARISR_AIRQ];
+    uint32_t seen[ARISR_SEEN];
+    uint8_t  seen_at;
+    uint8_t  next_id, seqno;
+    int      next_handle;
+    int      on_air;           /* index in air[], -1 = radio idle */
+    uint32_t on_air_until;
+    uint32_t counter, counter_limit;
+    uint32_t hello_at[ARISR_MAX_NETS], hello_last[ARISR_MAX_NETS];
+    bool     hello_urgent;
+    uint32_t duty_us, duty_at, hold_until;
+    arisr_stats_t stats;
+} arisr_node_t;
+
+/** counter: value persisted by ops.reserve_counters in the previous boot, 0 the first time. */
+ARISR_ERR arisr_node_init(arisr_node_t *n, const arisr_node_cfg_t *cfg, const arisr_ops_t *ops, void *ctx,
+                          uint32_t counter, uint32_t now);
+
+enum { ARISR_SEND_RELIABLE = 1, ARISR_SEND_URGENT = 2 /* reliable towards every destination */ };
+
+/**
+ * Queues a message. dests is an array of n_dest MAC addresses; FF:FF:FF:FF:FF:FF broadcasts.
+ * Returns a handle >= 0 (reported later in SENT/FAILED) or -(ARISR_ERR).
+ */
+int arisr_node_send(arisr_node_t *n, uint8_t net, const uint8_t (*dests)[6], uint8_t n_dest,
+                    const uint8_t *data, uint16_t len, uint8_t flags, uint32_t now);
+
+/** Sends to a node of another network through any courier in range (custody transfer). */
+int arisr_node_send_courier(arisr_node_t *n, uint8_t net, const uint8_t dst_net[4], const uint8_t dest[6],
+                            const uint8_t *data, uint16_t len, uint32_t now);
+
+/** buf is modified (decrypted in place). */
+void arisr_node_rx(arisr_node_t *n, uint8_t *buf, size_t len, int16_t rssi, int8_t snr, uint32_t now);
+void arisr_node_tx_done(arisr_node_t *n, uint32_t now);
+
+/** Runs timers and the transmit queue. Returns the milliseconds until it has work again. */
+uint32_t arisr_node_poll(arisr_node_t *n, uint32_t now);
+
+/** Route lookup, NULL if there is none. */
+const arisr_peer_t *arisr_node_route(const arisr_node_t *n, uint8_t net, const uint8_t mac[6], uint32_t now);
+
+extern const uint8_t ARISR_BROADCAST[6];
+
+#ifdef __cplusplus
+}
+#endif
+#endif

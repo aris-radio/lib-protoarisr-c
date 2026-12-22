@@ -63,6 +63,39 @@ Although the library is designed for a specific purpose, if you understand its f
 </p>
 <br /><br />
 
+## 🆕 Version 2: protocol v3 and network layer
+
+Version 2 keeps the original API and adds, without using dynamic memory:
+
+| Module | What it does |
+|---|---|
+| `arisr_frame.h` | Chunk codec. Writes protocol v3, reads v1, v2 and v3. Checks every size before reading. |
+| `arisr_sec.h` | AES-128-GCM, CMAC, key derivation. Replaces ECB for new networks. |
+| `arisr_node.h` | Network layer: discovery, routing, acknowledgements with RTT, fragmentation, replay protection, roles (node, relay, repeater, courier). |
+| `arisr_region.h` | Channel plans (EU868, US915, AS923...), LoRa time on air. |
+| `sim/` | Simulator that runs up to 128 real nodes over a modelled LoRa channel. |
+
+```c
+#include "arisr_node.h"
+
+arisr_node_init(&node, &cfg, &ops, ctx, saved_counter, millis());
+arisr_node_send(&node, 0, &dest, 1, data, len, ARISR_SEND_RELIABLE, millis());
+/* in the main loop */
+arisr_node_poll(&node, millis());
+```
+
+> [!WARNING]
+>
+> `ARISR_proto_parse` and `ARISR_proto_recv` trust the sizes written in the received header. With data
+> that comes from the radio use `ARISR_proto_parse_n` / `ARISR_proto_recv_n` or `arisr_frame_decode`.
+
+The specification is in [documentation](https://github.com/aris-radio/documentation).
+Run the tests with `make -j test`.
+
+**Memory.** With the default configuration a node takes about 13 KB of RAM. `ARISR_MAX_PEERS` should be
+at least the number of nodes of the network: beyond that, unknown destinations are flooded and
+delivery gets slower (in the 100 node simulation, 75 % within 8 s with 24 entries versus 98 % with 128).
+
 ## 🚀 Quick Start
 
 > [!NOTE]

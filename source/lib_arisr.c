@@ -44,7 +44,7 @@ const ARISR_AES128_KEY ARISR_DEFAULT_NULL_KEY = { 0x00 };
 ARISR_UINT8 ARISR_proto_ctrl_getField(const ARISR_UINT8 *ctrl, ARISR_UINT32 mask, ARISR_UINT8 shift)
 {
     if (!ctrl) {
-        return -1;
+        return 0;
     }
     // Interpret 'ctrl' as a uint32_t and apply 'mask'
     return (ARISR_UINT8)((
@@ -61,7 +61,7 @@ ARISR_UINT8 ARISR_proto_ctrl_getField(const ARISR_UINT8 *ctrl, ARISR_UINT32 mask
 // =============================================
 ARISR_ERR ARISR_proto_ctrl_setField(ARISR_UINT8 *ctrl, ARISR_UINT8 data, ARISR_UINT8 shift)
 {
-    if (!ctrl) {
+    if (!ctrl || shift > 31) {
         return (ARISR_ERR)kARISR_ERR_GENERIC;
     }
 
@@ -139,14 +139,67 @@ ARISR_ERR ARISR_proto_chunk_clean(ARISR_CHUNK *buffer)
     }
 
     // Reset the structure to zero
-    memset(buffer, 0, sizeof(ARISR_CHUNK_RAW));
+    memset(buffer, 0, sizeof(ARISR_CHUNK));
     return kARISR_OK;
+}
+
+// =============================================
+ARISR_ERR ARISR_proto_check_length(const ARISR_UINT8 *data, ARISR_UINT32 length, ARISR_UINT32 *frame_length)
+{
+    ARISR_UINT32 need = ARISR_PROTO_CRYPT_SIZE + ARISR_CTRL_SECTION_SIZE;
+    const ARISR_UINT8 *ctrl;
+
+    if (!data) {
+        return kARISR_ERR_GENERIC;
+    }
+    if (length < need) {
+        return kARISR_ERR_TRUNCATED;
+    }
+
+    ctrl  = data + ARISR_PROTO_CRYPT_SIZE;
+    need += 2 * ARISR_ADDRESS_SIZE;
+    need += (ARISR_UINT32)ARISR_proto_ctrl_getField(ctrl, ARISR_CTRL_DESTS_MASK, ARISR_CTRL_DESTS_SHIFT) * ARISR_ADDRESS_SIZE;
+    if (ARISR_proto_ctrl_getField(ctrl, ARISR_CTRL_FROM_MASK, ARISR_CTRL_FROM_SHIFT)) {
+        need += ARISR_ADDRESS_SIZE;
+    }
+    if (ARISR_proto_ctrl_getField(ctrl, ARISR_CTRL_MH_MASK, ARISR_CTRL_MH_SHIFT)) {
+        ARISR_UINT32 dl;
+        if (length < need + ARISR_CTRL2_SECTION_SIZE) {
+            return kARISR_ERR_TRUNCATED;
+        }
+        dl = (ARISR_UINT32)data[need] * ARISR_DATA_MULT;
+        need += ARISR_CTRL2_SECTION_SIZE;
+        if (dl > 0) {
+            need += dl + ARISR_CRC_SIZE;
+        }
+    }
+    need += ARISR_CRC_SIZE + ARISR_PROTO_ID_SIZE;
+
+    if (frame_length) {
+        *frame_length = need;
+    }
+    return (length < need) ? kARISR_ERR_TRUNCATED : kARISR_OK;
+}
+
+// =============================================
+ARISR_ERR ARISR_proto_parse_n(ARISR_CHUNK *buffer, const ARISR_UINT8 *data, ARISR_UINT32 length, const ARISR_AES128_KEY key, ARISR_UINT8 *id)
+{
+    ARISR_ERR err;
+
+    if (!buffer) {
+        return kARISR_ERR_GENERIC;
+    }
+    memset(buffer, 0, sizeof(ARISR_CHUNK));
+    if ((err = ARISR_proto_check_length(data, length, NULL)) != kARISR_OK) {
+        return err;
+    }
+    return ARISR_proto_parse(buffer, data, key, id);
 }
 
 // =============================================
 ARISR_ERR ARISR_proto_parse(ARISR_CHUNK *buffer, const ARISR_UINT8 *data, const ARISR_AES128_KEY key, ARISR_UINT8 *id)
 {
-    if (!buffer || !data) {
+    if (!buffer || !data || !id) {
         return kARISR_ERR_GENERIC;
     }
 
@@ -294,7 +347,7 @@ ARISR_ERR ARISR_proto_parse(ARISR_CHUNK *buffer, const ARISR_UINT8 *data, const 
 
     // Check if 'end' is the same as the provided 'id'
     if (memcmp(buffer->end, id, ARISR_PROTO_ID_SIZE) != 0) {
-        return kARISR_ERR_NOT_SAME_END;
+        ARISR_CLEAN_AND_RETURN(kARISR_ERR_NOT_SAME_END);
     }
 
     return kARISR_OK;
@@ -341,6 +394,12 @@ ARISR_ERR ARISR_proto_build(ARISR_UINT8 **buffer, ARISR_UINT32 *length, ARISR_CH
                 return err;
             }
 
+            // DL is an 8-bit count of ARISR_DATA_MULT-byte units
+            if (encrypted_length / ARISR_DATA_MULT > ARISR_MAX_UINT8) {
+                free(encrypted_data);
+                return kARISR_ERR_BUFFER_OVERFLOW;
+            }
+
             size += encrypted_length + ARISR_CRC_SIZE;
         }
     }
@@ -350,6 +409,7 @@ ARISR_ERR ARISR_proto_build(ARISR_UINT8 **buffer, ARISR_UINT32 *length, ARISR_CH
 
     // Check if the buffer was allocated
     if (!*buffer) {
+        free(encrypted_data);
         return kARISR_ERR_GENERIC;
     }
 
@@ -368,6 +428,8 @@ ARISR_ERR ARISR_proto_build(ARISR_UINT8 **buffer, ARISR_UINT32 *length, ARISR_CH
     /* =============== ARIS ================= */
     if ((err = ARISR_aes_aris_encrypt(key, *buffer + ARISR_PROTO_ID_SIZE)) != kARISR_OK) {
         free(*buffer);
+        *buffer = NULL;
+        free(encrypted_data);
         return err;
     }
 
@@ -424,7 +486,9 @@ ARISR_ERR ARISR_proto_build(ARISR_UINT8 **buffer, ARISR_UINT32 *length, ARISR_CH
     (*buffer)[p++] = (ARISR_UINT8)(crc) & 0xFF;
 
     /* =============== DATA ================= */
-    memcpy(*buffer + p, encrypted_data, encrypted_length);
+    if (encrypted_length > 0) {
+        memcpy(*buffer + p, encrypted_data, encrypted_length);
+    }
     p += encrypted_length;
 
     /* =============== CRC DATA ================= */
@@ -458,7 +522,7 @@ ARISR_ERR ARISR_proto_build(ARISR_UINT8 **buffer, ARISR_UINT32 *length, ARISR_CH
 // =============================================
 ARISR_ERR ARISR_proto_recv(ARISR_CHUNK_RAW *buffer, const ARISR_UINT8 *data, const ARISR_AES128_KEY key, ARISR_UINT8 *id)
 {
-    if (!buffer || !data) {
+    if (!buffer || !data || !id) {
         return kARISR_ERR_GENERIC;
     }
 
@@ -466,7 +530,8 @@ ARISR_ERR ARISR_proto_recv(ARISR_CHUNK_RAW *buffer, const ARISR_UINT8 *data, con
     memset(buffer, 0, sizeof(ARISR_CHUNK_RAW));
 
     unsigned int p = 0;
-    ARISR_UINT8 destinations, from_relay, more_headers, data_length;
+    ARISR_UINT8 destinations, from_relay, more_headers;
+    ARISR_UINT32 data_length;
     ARISR_UINT16 crc;
 
     memcpy(buffer->id, data, ARISR_PROTO_CRYPT_SIZE);
@@ -563,6 +628,21 @@ ARISR_ERR ARISR_proto_recv(ARISR_CHUNK_RAW *buffer, const ARISR_UINT8 *data, con
 }
 
 // =============================================
+ARISR_ERR ARISR_proto_recv_n(ARISR_CHUNK_RAW *buffer, const ARISR_UINT8 *data, ARISR_UINT32 length, const ARISR_AES128_KEY key, ARISR_UINT8 *id)
+{
+    ARISR_ERR err;
+
+    if (!buffer) {
+        return kARISR_ERR_GENERIC;
+    }
+    memset(buffer, 0, sizeof(ARISR_CHUNK_RAW));
+    if ((err = ARISR_proto_check_length(data, length, NULL)) != kARISR_OK) {
+        return err;
+    }
+    return ARISR_proto_recv(buffer, data, key, id);
+}
+
+// =============================================
 ARISR_ERR ARISR_proto_unpack(ARISR_CHUNK *buffer, ARISR_CHUNK_RAW *data, const ARISR_AES128_KEY key)
 {
     ARISR_ERR err;
@@ -647,7 +727,7 @@ ARISR_ERR ARISR_proto_unpack(ARISR_CHUNK *buffer, ARISR_CHUNK_RAW *data, const A
         buffer->ctrl2.data_length = decrypted_length;
     }
 
-    // Copy the end fieldç
+    // Copy the end field
     memcpy(buffer->end, data->end, ARISR_PROTO_ID_SIZE);    
 
     return kARISR_OK;
@@ -741,6 +821,11 @@ ARISR_ERR ARISR_proto_pack(ARISR_CHUNK_RAW *buffer, ARISR_CHUNK *data, const ARI
                 ARISR_RAW_CLEAN_AND_RETURN(err);
             }
 
+            if (encrypted_length / ARISR_DATA_MULT > ARISR_MAX_UINT8) {
+                free(encrypted_data);
+                ARISR_RAW_CLEAN_AND_RETURN(kARISR_ERR_BUFFER_OVERFLOW);
+            }
+
             // Copy the encrypted data
             free(buffer->data);
             buffer->data = encrypted_data;
@@ -779,7 +864,8 @@ ARISR_ERR ARISR_proto_send(ARISR_UINT8 **buffer, ARISR_CHUNK_RAW *data, ARISR_UI
 
     // Pointer to save size of the buffer
     unsigned int p, size;
-    ARISR_UINT8 dst_num, from, more_headers, data_length;
+    ARISR_UINT8 dst_num, from, more_headers;
+    ARISR_UINT32 data_length = 0;
     ARISR_UINT16 crc;
 
     // Minimun size of the buffer

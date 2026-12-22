@@ -1,40 +1,48 @@
-# Test Target
-TARGET = arisr_test
+# Tests of lib-protoarisr
+#
+#   make -j check           every suite (v1 compatibility + v3), one process per test
+#   make check SAN=         without AddressSanitizer/UBSan
+#   make run                only the original v1 suite, verbose
 
-# Directories
-SRC_DIR = ../source
-INC_DIR = ../include
-BIN_DIR = ../bin
-BUILD_DIR = ../build
+CC      ?= cc
+PEERS   ?= 128
+SAN     ?= -fsanitize=address,undefined -fno-sanitize-recover=undefined
+ROOT    := ..
+OUT     := $(ROOT)/build/test-$(PEERS)
+CFLAGS  += -std=gnu11 -O1 -g -Wall -Wextra $(SAN)
+CPPFLAGS += -I$(ROOT)/include -I$(ROOT)/sim -DARISR_MAX_PEERS=$(PEERS) -DARISR_PROTO_PARTIAL_FUNCTIONS
 
-# Source files
-SRCS = $(filter-out $(SRC_DIR)/main.c, $(wildcard $(SRC_DIR)/*.c)) main.c
-OBJS = $(patsubst %.c, $(BUILD_DIR)/%.o, $(notdir $(SRCS)))
+LIB   := $(patsubst $(ROOT)/source/%.c,$(OUT)/%.o,$(wildcard $(ROOT)/source/*.c))
+HDRS  := $(wildcard $(ROOT)/include/*.h $(ROOT)/sim/*.h *.h)
+TESTS := $(shell sed -n 's/^static void test_\([a-z0-9_]*\)(void).*/\1/p' test_v3.c)
 
-# Compiler settings
-CC = gcc
-CFLAGS = -Wall -Wextra -I$(INC_DIR) -DARISR_PROTO_PARTIAL_FUNCTIONS
-VPATH = $(SRC_DIR):.
+.PHONY: all check run clean v1 $(TESTS)
+all: $(OUT)/test_v1 $(OUT)/test_v3
 
-# Default target
-all: $(BIN_DIR)/$(TARGET)
+check: v1 $(TESTS)
+	@echo "all $(words $^) suites passed"
 
-# Link executable
-$(BIN_DIR)/$(TARGET): $(OBJS) | $(BIN_DIR)
+v1: $(OUT)/test_v1
+	@$< > $(OUT)/v1.log 2>&1 && echo "ok   v1 suite" || { tail -20 $(OUT)/v1.log; exit 1; }
+
+$(TESTS): $(OUT)/test_v3
+	@$< test_$@
+
+run: $(OUT)/test_v1
+	$<
+
+$(OUT)/test_v1: $(LIB) $(OUT)/main.o
+	$(CC) $(CFLAGS) $^ -o $@
+$(OUT)/test_v3: $(LIB) $(OUT)/arisr_sim.o $(OUT)/test_v3.o
 	$(CC) $(CFLAGS) $^ -o $@
 
-# Compilation pattern rule
-$(BUILD_DIR)/%.o: %.c | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -c $< -o $@
-
-# Combined directory creation rule
-$(BIN_DIR) $(BUILD_DIR):
+$(OUT)/%.o: $(ROOT)/source/%.c $(HDRS) | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+$(OUT)/%.o: $(ROOT)/sim/%.c $(HDRS) | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+$(OUT)/%.o: %.c $(HDRS) | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+$(OUT):
 	mkdir -p $@
-
-# Clean
 clean:
-	rm -rf $(BUILD_DIR) $(BIN_DIR)/$(TARGET)
-
-# Run
-run: $(BIN_DIR)/$(TARGET)
-	./$(BIN_DIR)/$(TARGET)
+	rm -rf $(OUT)

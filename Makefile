@@ -45,8 +45,9 @@ CC_MAC = o64-clang
 CC_ARM = arm-none-eabi-gcc
 AR_ARM = arm-none-eabi-ar
 
-# ARM settings
+# ARM settings (cortex-m3 = STM32F1, cortex-m4 = STM32F4)
 ARM_ARCH = cortex-m3
+ARM_CFLAGS = -mcpu=$(ARM_ARCH) -mthumb -Os -ffunction-sections -fdata-sections -Wall -Wextra -I$(INC_DIR)
 
 # Object files
 OBJS_LINUX = $(patsubst $(SRC_DIR)/%.c, $(BUILD_DIR)/$(LINUX_DIRNAME)/%.o, $(SRCS))
@@ -118,7 +119,7 @@ $(ARM_DIR)/$(LIB_STATIC): $(OBJS_ARM) | $(ARM_DIR)
 	$(AR_ARM) $(ARFLAGS) $@ $^
 
 $(BUILD_DIR)/$(ARM_DIRNAME)/%.o: $(SRC_DIR)/%.c | $(BUILD_DIR)/$(ARM_DIRNAME)
-	$(CC_ARM) -mcpu=$(ARM_ARCH) $(CFLAGS) -c $< -o $@
+	$(CC_ARM) $(ARM_CFLAGS) -c $< -o $@
 
 # Ensure directories exist
 $(LINUX_DIR) $(WIN_DIR) $(MAC_DIR) $(ARM_DIR) $(BUILD_DIR)/$(LINUX_DIRNAME) $(BUILD_DIR)/$(WIN_DIRNAME) $(BUILD_DIR)/$(MAC_DIRNAME) $(BUILD_DIR)/$(ARM_DIRNAME):
@@ -143,6 +144,11 @@ $(BUILD_OUTPUT)/include $(BUILD_OUTPUT)/lib:
 	mkdir -p $@
 
 
+
+# Every test suite, in parallel with `make -j test`
+.PHONY: test
+test:
+	$(MAKE) -C test check
 
 # Clean generated files
 clean:

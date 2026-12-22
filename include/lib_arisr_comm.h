@@ -98,7 +98,7 @@ typedef struct {
     ARISR_UINT8 crc_header[2];          // 2 Bytes
     ARISR_UINT8 *data;                  // n Bytes
     ARISR_UINT8 crc_data[2];            // 2 Bytes
-    ARISR_UINT8 end[2];                 // 4 Bytes
+    ARISR_UINT8 end[4];                 // 4 Bytes
 } ARISR_CHUNK;
 
 

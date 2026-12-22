@@ -1,0 +1,483 @@
+/*
+ * Copyright (C) 2025-2026 - ARIS Alliance
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "arisr_region.h"
+#include "arisr_sim.h"
+#include "lib_arisr.h"
+
+static int checks, fails;
+static const char *only;        /* argv[1]: run just the tests whose name contains it */
+#define CHECK(c) do { checks++; if (!(c)) { fails++; printf("  FAIL %s:%d  %s\n", __FILE__, __LINE__, #c); } } while (0)
+#define RUN(f) do { if (only && !strstr(#f, only)) break; int b = fails; f(); printf("%s %s\n", fails == b ? "ok  " : "FAIL", #f); } while (0)
+
+static void hex(const char *s, uint8_t *o) { for (; *s; s += 2) { unsigned v; sscanf(s, "%2x", &v); *o++ = (uint8_t)v; } }
+
+static uint32_t xs(uint32_t *r) { *r ^= *r << 13; *r ^= *r >> 17; *r ^= *r << 5; return *r; }
+
+/* ---- crypto: published vectors ---- */
+
+static void test_crc(void)
+{
+    const uint8_t a[] = "123456789", b[] = { 1, 2, 3, 4 };
+    CHECK(ARISR_crypt_crc16_calculate(a, 9) == 0x29B1);        /* CRC-16/IBM-3740 check value */
+    CHECK(ARISR_crypt_crc16_calculate(b, 4) == 0x89C3);        /* example of the thesis, 10.1.1 */
+}
+
+static void test_cmac(void)     /* RFC 4493 */
+{
+    uint8_t k[16], m[64], t[16], e[16];
+    hex("2b7e151628aed2a6abf7158809cf4f3c", k);
+    hex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710", m);
+    arisr_cmac(k, m, 0, t);  hex("bb1d6929e95937287fa37d129b756746", e); CHECK(!memcmp(t, e, 16));
+    arisr_cmac(k, m, 16, t); hex("070a16b46b4d4144f79bdd9dd04a287c", e); CHECK(!memcmp(t, e, 16));
+    arisr_cmac(k, m, 40, t); hex("dfa66747de9ae63030ca32611497c827", e); CHECK(!memcmp(t, e, 16));
+    arisr_cmac(k, m, 64, t); hex("51f0bebf7e3b9d92fc49741779363cfe", e); CHECK(!memcmp(t, e, 16));
+}
+
+static void test_gcm(void)      /* McGrew & Viega test case 4 (60 bytes + AAD) */
+{
+    arisr_net_t n;
+    uint8_t k[16], iv[12], aad[20], p[60], c[60], t[16], d[60];
+    memset(&n, 0, sizeof n);
+    hex("feffe9928665731c6d6a8f9467308308", k);
+    hex("cafebabefacedbaddecaf888", iv);
+    hex("feedfacedeadbeeffeedfacedeadbeefabaddad2", aad);
+    hex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39", p);
+    hex("42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091", c);
+    hex("5bc94fbc3221a5db94fae95ae7121a47", t);
+    AES_init_ctx(&n.gcm, k);
+    AES_ECB_encrypt(&n.gcm, n.h);
+    uint8_t tag[ARISR_GCM_TAG];
+    memcpy(d, p, 60);
+    arisr_gcm_seal(&n, iv, aad, 20, d, 60, tag);
+    CHECK(!memcmp(d, c, 60));
+    CHECK(!memcmp(tag, t, ARISR_GCM_TAG));
+    CHECK(arisr_gcm_open(&n, iv, aad, 20, d, 60, tag) == kARISR_OK && !memcmp(d, p, 60));
+    tag[3] ^= 1;
+    memcpy(d, c, 60);
+    CHECK(arisr_gcm_open(&n, iv, aad, 20, d, 60, tag) == kARISR_ERR_AUTH && !memcmp(d, c, 60));
+}
+
+/* ---- codec ---- */
+
+static const uint8_t ID[4] = { 0x00, 0x11, 0x22, 0x33 };
+static const uint8_t KEY[16] = { 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF };
+
+static arisr_frame_t sample(const uint8_t *p, uint16_t len)
+{
+    arisr_frame_t f = { .opt = 0, .seq = 5, .id = 110, .ack_req = true, .ttl = 7, .counter = 0x01020304, .payload = p, .len = len,
+                        .origin = { 0x00, 0x1A, 0x2B, 0x3C, 0x4D, 0x5E }, .dest = { 0xFA, 0x16, 0x3E, 0x2F, 0xEC, 0xA8 } };
+    return f;
+}
+
+static void test_roundtrip(void)
+{
+    arisr_net_t net;
+    uint8_t p[200], out[255], fw[255];
+    for (int i = 0; i < 200; i++) p[i] = (uint8_t)(i * 7);
+    for (int pub = 0; pub < 2; pub++) {
+        arisr_net_init(&net, ID, pub ? NULL : KEY);
+        for (int extra = 0; extra <= ARISR_MAX_EXTRA; extra++)
+            for (int len = 0; len <= (int)arisr_frame_capacity((uint8_t)extra); len++) {
+                arisr_frame_t f = sample(p, (uint16_t)len), g;
+                f.n_extra = (uint8_t)extra;
+                for (int i = 0; i < extra; i++) f.extra[i][5] = (uint8_t)i;
+                f.has_next = len & 1;
+                f.next[0] = 0x42;
+                size_t n = arisr_frame_encode(&net, &f, out, sizeof out);
+                CHECK(n > 0);
+                uint8_t relay[6] = { 2, 2, 2, 2, 2, 2 }, next[6] = { 4, 4, 4, 4, 4, 4 };
+                size_t m = arisr_frame_forward(&net, out, n, relay, (len & 2) ? next : NULL, 6, fw, sizeof fw);
+                CHECK(m > 0);
+                CHECK(arisr_frame_decode(&net, out, n, &g) == kARISR_OK && g.len == len && !memcmp(g.payload, p, (size_t)len));
+                CHECK(g.id == 110 && g.seq == 5 && g.ack_req && !g.more && g.ttl == 7 && g.counter == 0x01020304 && !g.relayed);
+                /* a relay changes hop fields and the end-to-end tag must still verify */
+                CHECK(arisr_frame_decode(&net, fw, m, &g) == kARISR_OK && g.len == len && !memcmp(g.payload, p, (size_t)len));
+                CHECK(g.relayed && g.relay[0] == 2 && g.ttl == 6 && g.has_next == !!(len & 2) && g.n_extra == extra);
+            }
+    }
+}
+
+static void fix_crcs(uint8_t *b, size_t n)       /* an attacker recomputes the CRCs */
+{
+    size_t h = 24 + 6u * (((unsigned)b[8] << 4 | b[9] >> 4) & 0xFF) + ((b[9] & 1) ? 6 : 0) + 4;
+    if (h + 2 > n) return;
+    uint16_t c = ARISR_crypt_crc16_calculate(b, (uint32_t)h);
+    b[h] = (uint8_t)(c >> 8); b[h + 1] = (uint8_t)c;
+    size_t d = (size_t)b[h - 4] * 8;
+    if (h + 2 + d + 2 > n) return;
+    c = ARISR_crypt_crc16_calculate(b + h + 2, (uint32_t)d);
+    b[h + 2 + d] = (uint8_t)(c >> 8); b[h + 3 + d] = (uint8_t)c;
+}
+
+static void test_tamper(void)
+{
+    arisr_net_t net, other;
+    uint8_t out[255], b[255];
+    arisr_frame_t f = sample((const uint8_t *)"open the valve", 14), g;
+    arisr_net_init(&net, ID, KEY);
+    size_t n = arisr_frame_encode(&net, &f, out, sizeof out);
+    int accepted = 0;
+    for (size_t bit = 0; bit < n * 8; bit++) {
+        memcpy(b, out, n);
+        b[bit / 8] ^= (uint8_t)(1 << (bit & 7));
+        CHECK(arisr_frame_decode(&net, b, n, &g) != kARISR_OK);      /* CRC catches every single bit error */
+        memcpy(b, out, n);
+        b[bit / 8] ^= (uint8_t)(1 << (bit & 7));
+        fix_crcs(b, n);
+        if (!memcmp(b, out, n)) continue;                            /* the bit was in a CRC */
+        if (arisr_frame_decode(&net, b, n, &g) == kARISR_OK) {
+            accepted++;                                          /* only hop fields may change */
+            CHECK(!memcmp(g.origin, f.origin, 6) && !memcmp(g.dest, f.dest, 6) && g.id == f.id && g.seq == f.seq &&
+                  g.counter == f.counter && g.len == f.len && !memcmp(g.payload, "open the valve", 14) && g.ack_req);
+        }
+    }
+    CHECK(accepted > 0 && accepted < 40);
+    uint8_t k2[16];
+    memcpy(k2, KEY, 16);
+    k2[0] ^= 1;                                                      /* same last byte: v1 signature could not tell */
+    arisr_net_init(&other, ID, k2);
+    memcpy(b, out, n);
+    CHECK(arisr_frame_decode(&other, b, n, &g) != kARISR_OK);
+    arisr_net_init(&other, ID, NULL);                                /* no downgrade to clear text */
+    n = arisr_frame_encode(&other, &f, b, sizeof b);
+    memcpy(b + 4, out + 4, 4);
+    fix_crcs(b, n);
+    CHECK(arisr_frame_decode(&net, b, n, &g) == kARISR_ERR_AUTH);
+}
+
+static void test_legacy(void)
+{
+    /* chunk built by the v1 library, decoded by the new codec */
+    ARISR_CHUNK c;
+    uint8_t *raw = NULL, d[41];
+    uint32_t len = 0;
+    memset(&c, 0, sizeof c);
+    for (int i = 0; i < 41; i++) d[i] = (uint8_t)i;
+    memcpy(c.id, ID, 4);
+    memcpy(c.aris, "ARIS", 4);
+    c.ctrl.version = 2; c.ctrl.sequence = 1; c.ctrl.identifier = 110; c.ctrl.more_header = 1;
+    c.origin[1] = 0x1A; c.destinationA[0] = 0xFA;
+    c.data = d; c.ctrl2.data_length = 41;
+    CHECK(ARISR_proto_build(&raw, &len, &c, KEY) == kARISR_OK);
+    arisr_net_t net;
+    arisr_frame_t f;
+    arisr_net_init(&net, ID, KEY);
+    for (uint32_t cut = 0; cut < len; cut++) {
+        ARISR_CHUNK x;
+        uint8_t *copy = malloc(cut ? cut : 1), id[4];                /* exact size: ASan sees any overread */
+        memcpy(copy, raw, cut);
+        memcpy(id, ID, 4);
+        CHECK(ARISR_proto_parse_n(&x, copy, cut, KEY, id) != kARISR_OK);
+        CHECK(arisr_frame_decode(&net, copy, cut, &f) != kARISR_OK);
+        free(copy);
+    }
+    CHECK(arisr_frame_decode(&net, raw, len, &f) == kARISR_OK && f.ver == 2 && f.len == 41 && !memcmp(f.payload, d, 41));
+    free(raw);
+}
+
+static void test_fuzz(void)
+{
+    arisr_net_t net;
+    arisr_frame_t f, g;
+    uint32_t r = 12345;
+#define R() xs(&r)
+    arisr_net_init(&net, ID, KEY);
+    int ok = 0;
+    for (int i = 0; i < 200000; i++) {
+        uint8_t t[255], p[190] = {0};
+        f = sample(p, (uint16_t)(R() % 190));
+        f.has_next = R() & 1;
+        size_t n = arisr_frame_encode(&net, &f, t, sizeof t);
+        if (!n) continue;
+        for (int k = (int)(R() % 6) + 1; k; k--) t[8 + R() % (n - 8)] = (uint8_t)R();
+        n = R() % 3 ? n : R() % (n + 1);
+        fix_crcs(t, n);
+        uint8_t *b = malloc(n ? n : 1), fw[255], relay[6] = {0};
+        memcpy(b, t, n);
+        arisr_frame_forward(&net, b, n, relay, NULL, 3, fw, sizeof fw);
+        ok += arisr_frame_decode(&net, b, n, &g) == kARISR_OK;
+        ARISR_CHUNK c;
+        uint8_t id[4];
+        memcpy(id, ID, 4);
+        if (ARISR_proto_parse_n(&c, b, (uint32_t)n, KEY, id) == kARISR_OK) ARISR_proto_chunk_clean(&c);
+        free(b);
+    }
+    CHECK(ok >= 0);
+}
+
+static void test_airtime(void)
+{
+    /* Semtech calculator: SF7/125k/4:5, 8 symbol preamble, explicit header, CRC */
+    CHECK(arisr_airtime_us(7, 125000, 5, 51) == 102656);
+    CHECK(arisr_airtime_us(12, 125000, 5, 51) == 2465792);
+    CHECK(arisr_airtime_us(7, 125000, 5, 255) == 399616);
+    CHECK(arisr_airtime_us(5, 125000, 5, 10) == 0);
+}
+
+/* ---- network, on the simulator ---- */
+
+enum { NODE = ARISR_ROLE_NODE, RELAY = ARISR_ROLE_RELAY, REPEATER = ARISR_ROLE_REPEATER, COURIER = ARISR_ROLE_COURIER };
+#define US 2        /* ARISR_US915: no duty cycle, keeps the scenarios short */
+
+static int messages(int node, const char *text, int *hops)
+{
+    int c = 0, total = sim_event_count(), from = total > SIM_EVENTS ? total - SIM_EVENTS : 0;
+    for (int i = from; i < total; i++) {
+        sim_event_t *e = sim_event(i);
+        if (e->type == SIM_EVT_MESSAGE && e->node == node && e->len == (int)strlen(text) && !memcmp(e->raw, text, strlen(text))) {
+            c++;
+            if (hops) *hops = e->ttl;
+        }
+    }
+    return c;
+}
+
+static int count_evt(int type, int node)
+{
+    int c = 0, total = sim_event_count(), from = total > SIM_EVENTS ? total - SIM_EVENTS : 0;
+    for (int i = from; i < total; i++) c += sim_event(i)->type == type && (node < 0 || sim_event(i)->node == node);
+    return c;
+}
+
+static int text(int from, int to, const char *s, int flags) { return sim_send(from, to, (const uint8_t *)s, (int)strlen(s), flags); }
+
+static int R_;       /* comfortable hop distance */
+static void setup(uint32_t seed, int region) { sim_reset(seed, 7, region, 290, 10000); R_ = sim_range_m() * 7 / 10; }
+
+static void test_point_to_point(void)
+{
+    setup(1, US);
+    sim_add(0, 0, NODE, 1, 0, 1);
+    sim_add(R_, 0, NODE, 1, 0, 1);
+    sim_step(3000);
+    CHECK(sim_route_next(0, 1) == 1 && sim_route_next(1, 0) == 0);
+    CHECK(text(0, 1, "hola", ARISR_SEND_RELIABLE) >= 0);
+    sim_step(3000);
+    CHECK(messages(1, "hola", NULL) == 1);
+    CHECK(count_evt(ARISR_EVT_SENT, 0) == 1);
+    CHECK(sim_srtt(0, 1) > 0);
+}
+
+static void test_isolation(void)       /* thesis 11.3: a ghost node hears everything and gets nothing */
+{
+    setup(2, US);
+    sim_add(0, 0, NODE, 1, 0, 1);
+    sim_add(R_, 0, NODE, 1, 0, 1);
+    sim_add(R_ / 2, 10, NODE, 9, 0, 1);
+    sim_step(3000);
+    text(0, -1, "secret", 0);
+    sim_step(2000);
+    CHECK(messages(1, "secret", NULL) == 1);
+    CHECK(messages(2, "secret", NULL) == 0);
+    CHECK(sim_node(2)->stats.foreign > 0 && sim_node(2)->stats.rx == 0);
+}
+
+static void test_mesh_line(void)
+{
+    int hops = 0;
+    setup(3, US);
+    for (int i = 0; i < 5; i++) sim_add(i * R_, 0, i % 4 ? RELAY : NODE, 1, 0, 1);
+    sim_step(60000);
+    CHECK(sim_route_next(0, 4) == 1);
+    CHECK(text(0, 4, "four hops", ARISR_SEND_RELIABLE) >= 0);
+    sim_step(20000);
+    CHECK(messages(4, "four hops", &hops) == 1 && hops == 4);
+    CHECK(count_evt(ARISR_EVT_SENT, 0) == 1);
+    CHECK(text(2, 0, "x", 0) == -(int)kARISR_ERR_ROLE);              /* thesis 11.2.5: relays never originate */
+}
+
+static void test_repeater(void)
+{
+    setup(4, US);
+    sim_add(0, 0, NODE, 1, 0, 0);
+    sim_add(R_, 0, REPEATER, 1, 0, 0);
+    sim_add(2 * R_, 0, NODE, 1, 0, 0);
+    sim_step(5000);
+    CHECK(text(0, 2, "via repeater", ARISR_SEND_RELIABLE) >= 0);
+    sim_step(15000);
+    CHECK(messages(2, "via repeater", NULL) == 1);
+    CHECK(count_evt(ARISR_EVT_SENT, 0) == 1);
+}
+
+static void test_self_healing(void)
+{
+    /* diamond: 0 - {1,2} - 3 */
+    setup(5, US);
+    sim_add(0, 0, NODE, 1, 0, 1);
+    sim_add(R_ * 9 / 10, R_ / 3, RELAY, 1, 0, 1);
+    sim_add(R_ * 9 / 10, -R_ / 3, RELAY, 1, 0, 1);
+    sim_add(R_ * 18 / 10, 0, NODE, 1, 0, 1);
+    sim_step(40000);
+    int via = sim_route_next(0, 3);
+    CHECK(via == 1 || via == 2);
+    sim_power(via, 0);
+    CHECK(text(0, 3, "still here", ARISR_SEND_RELIABLE) >= 0);
+    sim_step(40000);
+    CHECK(messages(3, "still here", NULL) == 1);
+    CHECK(count_evt(ARISR_EVT_SENT, 0) == 1);
+    CHECK(sim_route_next(0, 3) == 3 - via);
+}
+
+static void test_fragmentation(void)
+{
+    static uint8_t big[ARISR_MAX_MSG];
+    for (int i = 0; i < ARISR_MAX_MSG; i++) big[i] = (uint8_t)(i * 13 + (i >> 8));
+    setup(6, US);
+    sim_add(0, 0, NODE, 1, 0, 1);
+    sim_add(R_, 0, NODE, 1, 0, 1);
+    sim_step(3000);
+    int h = sim_send(0, 1, big, ARISR_MAX_MSG, ARISR_SEND_RELIABLE);
+    CHECK(h >= 0);
+    sim_step(60000);
+    int got = 0;
+    for (int i = 0; i < sim_event_count() && i < SIM_EVENTS; i++) {
+        sim_event_t *e = sim_event(i);
+        if (e->type == SIM_EVT_MESSAGE && e->node == 1) got += e->len == ARISR_MAX_MSG && e->id == (int32_t)sim_hash(big, ARISR_MAX_MSG);
+    }
+    CHECK(got == 1);
+    CHECK(sim_send(0, 1, big, ARISR_MAX_MSG + 1, 0) == -(int)kARISR_ERR_BUFFER_OVERFLOW);
+}
+
+static void test_multicast_urgent(void)
+{
+    setup(7, US);
+    for (int i = 0; i < 4; i++) sim_add(i * 100, 0, NODE, 1, 0, 1);
+    sim_step(5000);
+    int32_t to[3] = { 1, 2, 3 };
+    CHECK(sim_send_multi(0, to, 3, (const uint8_t *)"all of you", 10, ARISR_SEND_URGENT) >= 0);
+    sim_step(10000);
+    for (int i = 1; i < 4; i++) CHECK(messages(i, "all of you", NULL) == 1);
+    CHECK(count_evt(ARISR_EVT_ACKED, 0) >= 3 && count_evt(ARISR_EVT_SENT, 0) == 1);
+    /* one of them is dead: the sender must find out */
+    sim_power(3, 0);
+    sim_send_multi(0, to, 3, (const uint8_t *)"again", 5, ARISR_SEND_URGENT);
+    sim_step(120000);
+    CHECK(count_evt(ARISR_EVT_FAILED, 0) == 1);
+    CHECK(messages(1, "again", NULL) == 1);
+}
+
+static void test_courier(void)
+{
+    setup(8, US);
+    sim_add(0, 0, NODE, 1, 0, 1);
+    sim_add(R_, 0, COURIER, 1, 2, 1);
+    sim_add(2 * R_, 0, NODE, 2, 0, 1);
+    sim_add(R_, 200, COURIER, 1, 2, 1);          /* a second one: no duplicates allowed */
+    sim_step(15000);
+    CHECK(text(0, 2, "no route across networks", 0) >= 0);
+    sim_step(5000);
+    CHECK(messages(2, "no route across networks", NULL) == 0);
+    CHECK(sim_send_courier(0, 2, 2, (const uint8_t *)"hello net B", 11) >= 0);
+    sim_step(30000);
+    CHECK(messages(2, "hello net B", NULL) == 1);
+    for (int i = 0; i < sim_event_count() && i < SIM_EVENTS; i++)
+        if (sim_event(i)->type == SIM_EVT_MESSAGE && sim_event(i)->node == 2) CHECK(sim_event(i)->peer == 0);
+}
+
+static void test_replay(void)
+{
+    static uint8_t cap[255];
+    int len = 0;
+    setup(9, US);
+    sim_add(0, 0, NODE, 1, 0, 1);
+    sim_add(R_, 0, NODE, 1, 0, 1);
+    sim_step(3000);
+    int from = sim_event_count();
+    text(0, 1, "unlock", ARISR_SEND_RELIABLE);
+    sim_step(3000);
+    for (int i = from; i < sim_event_count() && !len; i++)
+        if (sim_event(i)->type == SIM_EVT_TX_START && sim_event(i)->node == 0) {
+            len = sim_event(i)->len;
+            memcpy(cap, sim_event(i)->raw, (size_t)len);
+        }
+    CHECK(len > 0);
+    for (int i = 0; i < 50; i++) { sim_inject(1, cap, len); sim_step(50); }
+    CHECK(messages(1, "unlock", NULL) == 1);
+    for (int i = 0; i < 70; i++) { text(0, 1, "n", ARISR_SEND_RELIABLE); sim_step(700); }     /* older than the window */
+    uint32_t before = sim_node(1)->stats.replay;
+    sim_inject(1, cap, len);
+    CHECK(sim_node(1)->stats.replay == before + 1);
+}
+
+static void test_reboot_nonce(void)
+{
+    /* a node that reboots must never reuse a counter: GCM would collapse */
+    setup(10, US);
+    sim_add(0, 0, NODE, 1, 0, 1);
+    sim_add(R_, 0, NODE, 1, 0, 1);
+    uint32_t top = 0;
+    for (int i = 0; i < 20; i++) {
+        sim_step(4000);
+        CHECK(sim_node(0)->counter > top);
+        top = sim_node(0)->counter;
+        sim_power(0, 0);
+        sim_step(100);
+        sim_power(0, 1);
+        CHECK(sim_node(0)->counter >= top);
+    }
+    sim_step(3000);
+    text(0, 1, "back", ARISR_SEND_RELIABLE);
+    sim_step(5000);
+    CHECK(messages(1, "back", NULL) == 1);
+}
+
+static void test_duty_cycle(void)
+{
+    setup(11, ARISR_EU868);
+    sim_add(0, 0, NODE, 1, 0, 0);
+    sim_add(R_, 0, NODE, 1, 0, 0);
+    static uint8_t b[1500];
+    uint32_t last = 0, worst = 0, hour[61] = {0};
+    for (int m = 0; m < 180; m++) {
+        for (int s = 0; s < 12; s++) { sim_send(0, 1, b, sizeof b, 0); sim_step(5000); }
+        hour[m % 61] = sim_node(0)->stats.airtime_ms;
+        last = m >= 60 ? hour[(m + 1) % 61] : 0;
+        uint32_t used = sim_node(0)->stats.airtime_ms - last;
+        if (used > worst) worst = used;
+    }
+    CHECK(worst <= 36000 && worst > 25000);                          /* 1 % of an hour, and actually used */
+}
+
+static void test_large_mesh(void)
+{
+    /* 100 nodes scattered at random, sparse unicast traffic */
+    uint32_t r = 77;
+    setup(12, US);
+    int side = R_ * 4, sent = 0, got = 0;
+    for (int i = 0; i < 100; i++) sim_add((int)(R() % (unsigned)side), (int)(R() % (unsigned)side), i % 4 ? NODE : RELAY, 1, 0, 1);
+    for (int i = 0; i < 100; i++) sim_node(i)->cfg.hello_ms = 60000;
+    sim_step(180000);
+    for (int i = 0; i < 100; i++) {
+        int a = (int)(R() % 100), b = (int)(R() % 100);
+        if (a % 4 == 0 || b % 4 == 0 || a == b) continue;
+        char m[16];
+        snprintf(m, sizeof m, "msg-%d", i);
+        if (text(a, b, m, ARISR_SEND_RELIABLE) < 0) continue;
+        int ok = 0;
+        sent++;
+        for (int k = 0; k < 20; k++) { sim_step(400); if (messages(b, m, NULL)) ok = 1; }
+        got += ok;
+    }
+    uint32_t collisions = 0;
+    for (int i = 0; i < 100; i++) collisions += sim_node(i)->stats.retries;
+    printf("     100 nodes: %d/%d delivered within 8 s, %u retransmissions\n", got, sent, collisions);
+    /* with fewer table entries than nodes, part of the traffic is flooded */
+    CHECK(sent > 30 && got * 100 >= sent * (ARISR_MAX_PEERS >= 100 ? 90 : 60));
+}
+
+int main(int argc, char **argv)
+{
+    only = argc > 1 ? argv[1] : NULL;
+    RUN(test_crc); RUN(test_cmac); RUN(test_gcm);
+    RUN(test_roundtrip); RUN(test_tamper); RUN(test_legacy); RUN(test_fuzz); RUN(test_airtime);
+    RUN(test_point_to_point); RUN(test_isolation); RUN(test_mesh_line); RUN(test_repeater); RUN(test_self_healing);
+    RUN(test_fragmentation); RUN(test_multicast_urgent); RUN(test_courier); RUN(test_replay); RUN(test_reboot_nonce);
+    RUN(test_duty_cycle); RUN(test_large_mesh);
+    printf("%d checks, %d failures\n", checks, fails);
+    return fails != 0;
+}
