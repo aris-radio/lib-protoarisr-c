@@ -30,6 +30,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include "lib_arisr_base.h"
+#include "lib_arisr_err.h"
 
 // Polinomio standard CRC-16-CCITT (X^16 + X^12 + X^5 + 1) = 0x1021
 // CRC-16-CCITT-FALSE or CRC-16/IBM-CCITT or CRC-16/AUTOSAR or CRC-16/IBM-3740
