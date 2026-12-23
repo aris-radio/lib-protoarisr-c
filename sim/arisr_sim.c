@@ -30,7 +30,9 @@ static float db(float x)
     return 3.0102999566f * (float)e + 4.3429448190f * ln;
 }
 
-static float noise_dbm(void) { return -174.f + 6.f + db((float)arisr_region((uint8_t)S_region)->bw_hz); }
+/* sf 0 = FSK at 50 kbit/s, received in 167 kHz */
+static float noise_dbm(void) { return -174.f + 6.f + db(S_sf ? (float)arisr_region((uint8_t)S_region)->bw_hz : 167e3f); }
+static int floor_q4(void) { return S_sf ? arisr_snr_floor_q4((uint8_t)S_sf) : arisr_phy_fsk50.floor_q4; }
 
 static float mean_dbm(int a, int b)
 {
@@ -86,7 +88,7 @@ static bool op_send(void *ctx, uint8_t net, const uint8_t *buf, size_t len)
     t->live = true;
     t->node = idx(ctx);
     t->start = now_ms;
-    t->end = now_ms + arisr_airtime_us((uint8_t)S_sf, r->bw_hz, r->cr, (uint16_t)len) / 1000 + 1;
+    t->end = now_ms + (S_sf ? arisr_airtime_us((uint8_t)S_sf, r->bw_hz, r->cr, (uint16_t)len) : arisr_phy_fsk50.airtime_us((uint16_t)len)) / 1000 + 1;
     t->len = (int)len;
     memcpy(t->buf, buf, len);
     sim_event_t *e = emit(SIM_EVT_TX_START, t->node);
@@ -101,7 +103,7 @@ static bool op_busy(void *ctx, uint8_t net)
     (void)net;
     for (int i = 0; i < TXS; i++)
         if (txs[i].live && txs[i].start < now_ms && nodes[txs[i].node].on &&
-            4 * (mean_dbm(txs[i].node, idx(ctx)) - noise_dbm()) > arisr_snr_floor_q4((uint8_t)S_sf)) return true;
+            4 * (mean_dbm(txs[i].node, idx(ctx)) - noise_dbm()) > floor_q4()) return true;
     return false;
 }
 
@@ -114,6 +116,7 @@ static void op_msg(void *ctx, const arisr_msg_t *m)
     e->peer = mac_node(m->origin);
     e->net = m->net;
     e->ttl = m->hops;
+    e->opt = m->type;
     e->len = m->len;
     e->id = (int32_t)sim_hash(m->data, m->len);
     memcpy(e->raw, m->data, m->len < 256 ? m->len : 256);
@@ -153,7 +156,7 @@ int sim_add(int x, int y, int role, int net_a, int net_b, int relay)
     snode_t *s = &nodes[n_nodes];
     const arisr_region_t *r = arisr_region((uint8_t)S_region);
     arisr_node_cfg_t c = { .role = (arisr_role_t)role, .relay = relay, .n_nets = role == ARISR_ROLE_COURIER ? 2 : 1,
-                           .hello_ms = (uint32_t)S_hello, .sf = (uint8_t)S_sf, .cr = r->cr, .bw_hz = r->bw_hz,
+                           .hello_ms = (uint32_t)S_hello, .sf = (uint8_t)S_sf, .phy = S_sf ? NULL : &arisr_phy_fsk50, .cr = r->cr, .bw_hz = r->bw_hz,
                            .duty_permille = r->duty_permille, .lat_e7 = y * 90, .lon_e7 = x * 90 };
     node_mac(n_nodes, c.mac);
     net_cfg(net_a, &c.nets[0]);
@@ -219,7 +222,7 @@ static void tx_end(stx_t *t)
         if (r == t->node || !nodes[r].on) continue;
         float p = mean_dbm(t->node, r) + ((float)(rnd32() % 1000) + (float)(rnd32() % 1000) - 1000) / 250.f;
         float snr = p - noise_dbm();
-        if (4 * snr < arisr_snr_floor_q4((uint8_t)S_sf)) continue;
+        if (4 * snr < floor_q4()) continue;
         bool lost = false;
         for (int i = 0; i < TXS && !lost; i++) {
             const stx_t *o = &txs[i];
@@ -233,7 +236,7 @@ static void tx_end(stx_t *t)
         }
         uint8_t b[ARISR_MTU];
         memcpy(b, t->buf, (size_t)t->len);
-        int s = (int)(snr > 12 ? 12 : snr);                     /* the SX1276 saturates around there */
+        int s = (int)(S_sf && snr > 12 ? 12 : snr > 100 ? 100 : snr);  /* the SX1276 saturates around there with LoRa */
         arisr_node_rx(&nodes[r].n, b, (size_t)t->len, (int16_t)p, (int8_t)s, now_ms);
         nodes[r].poll = now_ms;
     }
@@ -255,7 +258,7 @@ int sim_now(void) { return (int)now_ms; }
 int sim_range_m(void)
 {
     int lo = 1, hi = 1000000;
-    float budget = (float)arisr_region((uint8_t)S_region)->eirp_dbm - 31.5f - noise_dbm() - (float)arisr_snr_floor_q4((uint8_t)S_sf) / 4;
+    float budget = (float)arisr_region((uint8_t)S_region)->eirp_dbm - 31.5f - noise_dbm() - (float)floor_q4() / 4;
     while (lo < hi) {
         int mid = (lo + hi + 1) / 2;
         if (S_n * db((float)mid) <= budget) lo = mid; else hi = mid - 1;

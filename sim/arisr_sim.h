@@ -30,7 +30,7 @@ typedef struct {
 
 enum { SIM_EVT_TX_START = 100, SIM_EVT_TX_END, SIM_EVT_COLLISION, SIM_EVT_MESSAGE };
 
-void     sim_reset(uint32_t seed, int sf, int region, int path_loss_x100, int hello_ms);
+void     sim_reset(uint32_t seed, int sf /* 0 = FSK */, int region, int path_loss_x100, int hello_ms);
 int      sim_add(int x_m, int y_m, int role, int net_a, int net_b, int relay);
 void     sim_move(int node, int x_m, int y_m);
 void     sim_power(int node, int on);              /* switching on reboots the node */
