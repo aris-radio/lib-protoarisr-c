@@ -46,6 +46,11 @@ extern "C" {
 #define ARISR_SEEN       48
 #endif
 
+/* How long a node or a courier keeps trying to hand over a message that travels between networks */
+#ifndef ARISR_CUSTODY_MS
+#define ARISR_CUSTODY_MS (24u * 3600u * 1000u)
+#endif
+
 #define ARISR_TTL_DEFAULT  7
 #define ARISR_METRIC_INF   64
 #define ARISR_MAX_ATTEMPTS 6
@@ -135,7 +140,8 @@ typedef struct {
     uint8_t  dest[ARISR_MAX_DESTS][6];
     uint16_t acked_mask, len;
     int      handle;
-    uint32_t counter, sent_at, deadline;
+    uint32_t counter, sent_at, deadline, since;
+    uint16_t tries;            /* of a courier message: not limited to ARISR_MAX_ATTEMPTS */
     uint8_t  data[ARISR_MAX_MSG];
 } arisr_tx_t;
 

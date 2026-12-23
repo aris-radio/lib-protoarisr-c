@@ -416,8 +416,8 @@ static void on_hello(arisr_node_t *n, uint8_t net, const arisr_frame_t *f, int16
         drop(n, kARISR_ERR_TRUNCATED, net, f);
         return;
     }
-    bool is_new = !peer_find(n, net, f->origin) || !peer_find(n, net, f->origin)->neighbour;
     arisr_peer_t *p = peer_get(n, net, f->origin, now);
+    bool is_new = !p->neighbour || now - p->hello > hello_period(n) * 5 / 2;            /* or it is back */
     p->neighbour = true;
     p->authenticated = f->sec != ARISR_SEC_NONE;
     p->role = b[1];
@@ -439,7 +439,15 @@ static void on_hello(arisr_node_t *n, uint8_t net, const arisr_frame_t *f, int16
         uint8_t m = r[6] >= ARISR_METRIC_INF || r[6] + cost >= ARISR_METRIC_INF ? ARISR_METRIC_INF : (uint8_t)(r[6] + cost);
         news |= route_update(n, net, r, f->origin, m, r[7], now);
     }
-    if (is_new) event(n, ARISR_EVT_PEER, kARISR_OK, net, -1, f->origin, f);
+    if (is_new) {
+        event(n, ARISR_EVT_PEER, kARISR_OK, net, -1, f->origin, f);
+        for (int i = 0; i < ARISR_TX_SLOTS; i++) {      /* what the couriers were waiting for */
+            arisr_tx_t *t = &n->tx[i];
+            uint32_t at = now + airtime_ms(n, 100) * 2 + rnd(n, airtime_ms(n, 100) * 4);
+            if (t->used && t->courier && t->net == net && t->state == TX_WAIT_ACK && t->attempt &&
+                (!t->broadcast || p->role == ARISR_ROLE_COURIER) && LATER(t->deadline, at)) t->deadline = at;
+        }
+    }
     if (is_new || news || b[0] == HELLO_REQUEST) hello_soon(n, now, airtime_ms(n, 150) * 6);
 }
 
@@ -480,7 +488,7 @@ static int queue_msg(arisr_node_t *n, uint8_t net, const uint8_t (*dests)[6], ui
     t->handle = n->next_handle;
     n->next_handle = (n->next_handle + 1) & 0x7FFF;
     t->state = TX_READY;
-    t->deadline = now;
+    t->deadline = t->since = now;
     if (!take_counter(n, &t->counter)) return -(int)kARISR_ERR_NO_RESOURCES;
     t->used = true;
     return t->handle;
@@ -527,6 +535,13 @@ static uint32_t rto(const arisr_node_t *n, const arisr_tx_t *t, size_t frame_len
     return wait << (t->attempt > 3 ? 3 : t->attempt);
 }
 
+/* Nobody around to take the message: ever longer pauses. Meeting somebody new ends them, see on_hello. */
+static uint32_t custody_pause(const arisr_node_t *n, const arisr_tx_t *t)
+{
+    uint32_t k = t->tries > 3 ? t->tries - 3u : 0, wait = hello_period(n) << (k > 5 ? 5 : k);
+    return wait > 600000 ? 600000 : wait;
+}
+
 static void tx_finish(arisr_node_t *n, arisr_tx_t *t, ARISR_ERR err, uint32_t now)
 {
     (void)now;
@@ -538,6 +553,7 @@ static void tx_finish(arisr_node_t *n, arisr_tx_t *t, ARISR_ERR err, uint32_t no
 static void tx_next_chunk(arisr_node_t *n, arisr_tx_t *t, uint32_t now)
 {
     t->attempt = 0;
+    t->tries = 0;
     t->acked_mask = 0;
     hop_forget(n);
     if (++t->seq >= chunk_count(t)) {
@@ -557,7 +573,15 @@ static void tx_run(arisr_node_t *n, int slot, uint32_t now)
     arisr_tx_t *t = &n->tx[slot];
     if (t->state == TX_WAIT_ACK && DUE(t->deadline, now)) {
         hop_forget(n);
-        if (++t->attempt >= ARISR_MAX_ATTEMPTS) {
+        t->attempt++;
+        if (t->courier) {
+            if (t->tries < UINT16_MAX) t->tries++;
+            if (now - t->since > ARISR_CUSTODY_MS) { tx_finish(n, t, kARISR_ERR_GENERIC, now); return; }
+            if (t->attempt > 7) {                       /* the field is full: go on with a new counter */
+                if (!take_counter(n, &t->counter)) { tx_finish(n, t, kARISR_ERR_NO_RESOURCES, now); return; }
+                t->attempt = 1;
+            }
+        } else if (t->attempt >= ARISR_MAX_ATTEMPTS) {
             tx_finish(n, t, kARISR_ERR_GENERIC, now);
             return;
         }
@@ -931,7 +955,7 @@ void arisr_node_tx_done(arisr_node_t *n, uint32_t now)
     if (t->ack_req) {
         t->state = TX_WAIT_ACK;
         t->sent_at = now;
-        t->deadline = now + rto(n, t, a->len, now);
+        t->deadline = now + (t->courier && t->tries >= 3 ? custody_pause(n, t) : rto(n, t, a->len, now));
     } else {
         tx_next_chunk(n, t, now);
         /* without acknowledgements, give relays the time to clear the channel */

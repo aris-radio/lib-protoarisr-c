@@ -379,6 +379,29 @@ static void test_courier(void)
         if (sim_event(i)->type == SIM_EVT_MESSAGE && sim_event(i)->node == 2) CHECK(sim_event(i)->peer == 0);
 }
 
+static void test_courier_journey(void)
+{
+    /* The courier arrives after 40 minutes, travels 40 more out of everybody's range, and then delivers */
+    setup(8, ARISR_EU868);
+    sim_add(0, 0, NODE, 1, 0, 1);
+    sim_add(40 * R_, 0, COURIER, 1, 2, 1);
+    sim_add(80 * R_, 0, NODE, 2, 0, 1);
+    sim_step(20000);
+    CHECK(sim_send_courier(0, 2, 2, (const uint8_t *)"by road", 7) >= 0);
+    sim_step(2400000);
+    CHECK(sim_node(0)->tx[0].used);
+    sim_move(1, R_, 0);
+    sim_step(40000);
+    CHECK(!sim_node(0)->tx[0].used);                 /* in the hands of the courier */
+    sim_move(1, 40 * R_, 0);
+    sim_step(2400000);
+    CHECK(messages(2, "by road", NULL) == 0);
+    sim_move(1, 79 * R_, 0);
+    sim_step(40000);
+    CHECK(messages(2, "by road", NULL) == 1);
+    CHECK(!sim_node(1)->tx[0].used && !sim_node(1)->tx[1].used);
+}
+
 static void test_replay(void)
 {
     static uint8_t cap[255];
@@ -501,7 +524,7 @@ int main(int argc, char **argv)
     RUN(test_crc); RUN(test_cmac); RUN(test_gcm);
     RUN(test_roundtrip); RUN(test_tamper); RUN(test_legacy); RUN(test_fuzz); RUN(test_airtime);
     RUN(test_point_to_point); RUN(test_isolation); RUN(test_mesh_line); RUN(test_repeater); RUN(test_self_healing);
-    RUN(test_fragmentation); RUN(test_multicast_urgent); RUN(test_courier); RUN(test_replay); RUN(test_reboot_nonce);
+    RUN(test_fragmentation); RUN(test_multicast_urgent); RUN(test_courier); RUN(test_courier_journey); RUN(test_replay); RUN(test_reboot_nonce);
     RUN(test_duty_cycle); RUN(test_large_mesh); RUN(test_dense_duty);
     printf("%d checks, %d failures\n", checks, fails);
     return fails != 0;

@@ -94,7 +94,11 @@ Run the tests with `make -j test`.
 
 **Memory.** With the default configuration a node takes about 13 KB of RAM. `ARISR_MAX_PEERS` should be
 at least the number of nodes of the network: beyond that, unknown destinations are flooded and
-delivery gets slower (in the 100 node simulation, 75 % within 8 s with 24 entries versus 98 % with 128).
+delivery gets slower (in the 100 node simulation, 47 of 56 messages within 8 s with 24 entries versus 56 of 56 with 128).
+
+**Capacity.** One channel is shared by everybody and, in a 1 % duty cycle band, airtime is scarce. In a simulated EU868
+network of 60 nodes, one message every 30 s across several hops arrives 98 to 99 % of the time. Sending without pause
+exceeds what the band allows and about a third of the messages is lost.
 
 ## 🚀 Quick Start
 
