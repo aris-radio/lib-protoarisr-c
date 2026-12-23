@@ -713,6 +713,57 @@ static void test_reboot_nonce(void)
     CHECK(messages(1, "back", NULL) == 1);
 }
 
+/* Two radios: orders from afar by LoRa in one band, and FSK in another. What one spends does not hold the other back */
+static struct { uint32_t us[2], longest[2], n[2]; uint8_t on_air; bool sending; } two;
+static bool two_send(void *x, uint8_t net, const uint8_t *b, size_t len)
+{
+    (void)x; (void)b;
+    uint32_t us = net ? arisr_phy_fsk50.airtime_us((uint16_t)len) : arisr_airtime_us(9, 125000, 5, (uint16_t)len);
+    two.us[net] += us; two.n[net]++; two.sending = true;
+    if (us > two.longest[net]) two.longest[net] = us;
+    return true;
+}
+static uint32_t two_random(void *x) { (void)x; static uint32_t r = 7; return r = r * 1103515245u + 12345u; }
+static bool two_reserve(void *x, uint32_t c) { (void)x; (void)c; return true; }
+static void two_message(void *x, const arisr_msg_t *m) { (void)x; (void)m; }
+
+static void two_hour(const arisr_link_t *b, uint32_t busy_a, uint32_t busy_b)     /* one hour with as much as fits */
+{
+    static arisr_node_t n;
+    const arisr_ops_t ops = { .radio_send = two_send, .random = two_random, .reserve_counters = two_reserve, .on_message = two_message };
+    const arisr_region_t *g = arisr_region(ARISR_EU869);
+    arisr_node_cfg_t c = { .mac = { 2, 0, 0, 0, 0, 1 }, .n_nets = 2, .sf = 9, .cr = g->cr, .bw_hz = g->bw_hz, .duty_permille = g->duty_permille,
+                           .nets = { { { 'F', 'A', 'R', '1' }, { 1 }, false }, { { 'N', 'E', 'A', 'R' }, { 2 }, false } }, .link_b = b };
+    uint8_t body[100] = { 0 };
+    memset(&two, 0, sizeof two);
+    CHECK(arisr_node_init(&n, &c, &ops, NULL, 1, 0) == kARISR_OK);
+    for (uint32_t t = 0; t < 3600000; t += 10) {
+        if (busy_a && t % busy_a == 0) arisr_node_send(&n, 0, &ARISR_BROADCAST, 1, body, sizeof body, 0, t);
+        if (busy_b && t % busy_b == 0) arisr_node_send(&n, 1, &ARISR_BROADCAST, 1, body, sizeof body, 0, t);
+        two.sending = false;
+        arisr_node_poll(&n, t);
+        if (two.sending) arisr_node_tx_done(&n, t + 5);
+    }
+}
+
+static void test_two_links(void)
+{
+    const arisr_region_t *g = arisr_region(ARISR_EU869), *h = arisr_region(ARISR_EU868);
+    CHECK(ARISR_EU869 == 7 && g && g->freq_hz == 869525000 && g->duty_permille == 100 && g->eirp_dbm <= 29);
+    const arisr_link_t fsk = { .duty_permille = h->duty_permille, .phy = &arisr_phy_fsk50, .own_band = true };
+    two_hour(&fsk, 200, 200);                                                   /* both saturated: each one has its own allowance */
+    printf("     two bands: %u and %u ms of 360000 and 36000\n", two.us[0] / 1000, two.us[1] / 1000);
+    CHECK(two.us[0] <= 360000000u && two.us[0] > 300000000u);
+    CHECK(two.us[1] <= 36000000u && two.us[1] > 26000000u);
+    CHECK(two.longest[0] > 10 * two.longest[1]);
+    uint32_t alone = two.n[1];
+    two_hour(&fsk, 200, 0);                                                     /* a full LoRa side leaves the beacons of the other alone */
+    CHECK(two.n[1] >= 50 && alone > 1000);
+    arisr_link_t shared = { .duty_permille = g->duty_permille, .phy = &arisr_phy_fsk50 };
+    two_hour(&shared, 200, 200);                                                /* the same band: one allowance for both */
+    CHECK(two.us[0] + two.us[1] <= 360000000u && two.us[0] + two.us[1] > 300000000u);
+}
+
 static void test_duty_cycle(void)
 {
     setup(11, ARISR_EU868);
@@ -790,7 +841,7 @@ int main(int argc, char **argv)
     RUN(test_point_to_point); RUN(test_isolation); RUN(test_mesh_line); RUN(test_repeater); RUN(test_self_healing);
     RUN(test_fragmentation); RUN(test_multicast_urgent); RUN(test_courier); RUN(test_courier_journey); RUN(test_replay); RUN(test_replay_after_restart); RUN(test_replay_forgotten_peer);
     RUN(test_replay_ack); RUN(test_freshness_question); RUN(test_rekey); RUN(test_admin); RUN(test_other_radio); RUN(test_typed); RUN(test_reboot_nonce);
-    RUN(test_duty_cycle); RUN(test_large_mesh); RUN(test_dense_duty);
+    RUN(test_duty_cycle); RUN(test_two_links); RUN(test_large_mesh); RUN(test_dense_duty);
     printf("%d checks, %d failures\n", checks, fails);
     return fails != 0;
 }

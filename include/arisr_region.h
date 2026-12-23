@@ -29,7 +29,7 @@ typedef struct {
     uint16_t dwell_ms;         /* 0 = no limit per transmission */
 } arisr_region_t;
 
-enum { ARISR_EU868, ARISR_EU433, ARISR_US915, ARISR_AU915, ARISR_AS923, ARISR_IN865, ARISR_KR920, ARISR_REGIONS };
+enum { ARISR_EU868, ARISR_EU433, ARISR_US915, ARISR_AU915, ARISR_AS923, ARISR_IN865, ARISR_KR920, ARISR_EU869, ARISR_REGIONS };
 
 const arisr_region_t *arisr_region(uint8_t id);     /* NULL if unknown */
 

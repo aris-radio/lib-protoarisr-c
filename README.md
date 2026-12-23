@@ -40,6 +40,7 @@ LoRa is the default. For another one, say how long a chunk takes and how much si
 
 ```c
 cfg.phy = &arisr_phy_fsk50;     /* open FSK at 50 kbit/s, already here. Or your own arisr_phy_t */
+cfg.link_b = &other;            /* arisr_link_t: the second network has a radio of its own, with another profile and duty cycle */
 ```
 
 [How to write the driver of a radio](https://aris-radio.github.io/documentation/inside/radios.html).

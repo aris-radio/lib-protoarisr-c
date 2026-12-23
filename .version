@@ -1,6 +1,6 @@
 LibraryName=libprotoarisr
 Protocol=v3
-Library=v2.2.0
+Library=v2.4.0
 Major=2
-Minor=2
+Minor=4
 Patch=0
