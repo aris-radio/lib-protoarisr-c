@@ -251,7 +251,7 @@ int checkBuffer(ARISR_CHUNK *interface, int i)
     }
 
     // Check if data match
-    if (memcmp(interface->data, ARISR_RAW_TEST_UNPACK[i-1].data_plain, interface->ctrl2.data_length) != 0) {
+    if (interface->ctrl2.data_length != 0 && memcmp(interface->data, ARISR_RAW_TEST_UNPACK[i-1].data_plain, interface->ctrl2.data_length) != 0) {
         LOG_ERROR("TEST %zu FAILED DATA MISMATCH", i);
         return -1;
     }
