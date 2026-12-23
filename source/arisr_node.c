@@ -51,6 +51,8 @@ static void drop(arisr_node_t *n, ARISR_ERR err, uint8_t net, const arisr_frame_
     event(n, ARISR_EVT_DROP, err, net, -1, f ? f->origin : NULL, f);
 }
 
+static bool is_message(const arisr_frame_t *f) { return f->opt == ARISR_OPT_DATA || f->opt == ARISR_OPT_COURIER || f->opt == ARISR_OPT_ADMIN; }
+
 /* ---- counters ------------------------------------------------------------ */
 
 static bool take_counter(arisr_node_t *n, uint32_t *out)
@@ -280,7 +282,7 @@ static void hop_confirm(arisr_node_t *n, uint8_t net, const arisr_frame_t *f)
             hop_done(n, i);
         else if (f->opt == ARISR_OPT_SYNC && arisr_frame_peek(&n->nets[net], a->buf, a->len, &g) == kARISR_OK &&
                  same(g.origin, f->dest) && same(g.dest, f->origin) &&
-                 (f->ack_req ? g.opt == ARISR_OPT_DATA || g.opt == ARISR_OPT_COURIER : g.opt == ARISR_OPT_SYNC && g.id == f->id))
+                 (f->ack_req ? is_message(&g) : g.opt == ARISR_OPT_SYNC && g.id == f->id))
             hop_done(n, i);                             /* it arrived: a question about it, or the answer to ours */
     }
 }
@@ -493,7 +495,7 @@ static int queue_msg(arisr_node_t *n, uint8_t net, const uint8_t (*dests)[6], ui
 {
     arisr_tx_t *t = NULL;
     if (net >= n->cfg.n_nets || !n_dest || n_dest > ARISR_MAX_DESTS || (len && !data)) return -(int)kARISR_ERR_INVALID_ARGUMENT;
-    if (n->cfg.role == ARISR_ROLE_RELAY || n->cfg.role == ARISR_ROLE_REPEATER) return -(int)kARISR_ERR_ROLE;
+    if ((n->cfg.role == ARISR_ROLE_RELAY && !(flags & ARISR_SEND_ADMIN)) || n->cfg.role == ARISR_ROLE_REPEATER) return -(int)kARISR_ERR_ROLE;
     if ((uint32_t)len + hdr_len > ARISR_MAX_MSG) return -(int)kARISR_ERR_BUFFER_OVERFLOW;
     for (int i = 0; i < ARISR_TX_SLOTS && !t; i++) if (!n->tx[i].used) t = &n->tx[i];
     if (!t) return -(int)kARISR_ERR_NO_RESOURCES;
@@ -507,6 +509,7 @@ static int queue_msg(arisr_node_t *n, uint8_t net, const uint8_t (*dests)[6], ui
     if (len) memcpy(t->data + hdr_len, data, len);
     t->net = net;
     t->courier = hdr_len != 0;
+    t->opt = t->courier ? ARISR_OPT_COURIER : flags & ARISR_SEND_ADMIN ? ARISR_OPT_ADMIN : ARISR_OPT_DATA;
     t->broadcast = is_bcast(dests[0]);
     t->urgent = (flags & ARISR_SEND_URGENT) && n_dest > 1;
     t->ack_req = t->courier || (!t->broadcast && (flags & (ARISR_SEND_RELIABLE | ARISR_SEND_URGENT)));
@@ -640,7 +643,7 @@ static void tx_run(arisr_node_t *n, int slot, uint32_t now)
 
     uint16_t c = chunk_size(t), off = (uint16_t)(t->seq * c);
     arisr_frame_t f = {
-        .opt = t->courier ? ARISR_OPT_COURIER : ARISR_OPT_DATA,
+        .opt = t->opt,
         .seq = t->seq, .id = t->id, .ack_req = t->ack_req, .more = t->seq + 1 < chunk_count(t),
         .ttl = ARISR_TTL_DEFAULT, .attempt = t->attempt, .urgent = t->urgent,
         .n_extra = (uint8_t)(t->n_dest - 1), .counter = t->counter,
@@ -658,7 +661,7 @@ static void on_ack(arisr_node_t *n, uint8_t net, const arisr_frame_t *f, uint32_
     for (int i = 0; i < ARISR_TX_SLOTS; i++) {
         arisr_tx_t *t = &n->tx[i];
         if (!t->used || t->net != net || !t->ack_req || t->id != f->id || t->seq != f->seq || t->state == TX_QUEUED) continue;
-        if (f->len < ACK_LEN || f->payload[0] != (t->courier ? ARISR_OPT_COURIER : ARISR_OPT_DATA) ||
+        if (f->len < ACK_LEN || f->payload[0] != t->opt ||
             (uint32_t)get32(f->payload + 1) != t->counter) continue;
         int who = t->courier ? 0 : -1;                  /* any courier may take custody */
         for (int d = 0; d < t->n_dest && who < 0; d++) if (same(t->dest[d], f->origin)) who = d;
@@ -687,7 +690,7 @@ static void on_ack(arisr_node_t *n, uint8_t net, const arisr_frame_t *f, uint32_
 
 static void deliver(arisr_node_t *n, uint8_t net, const arisr_frame_t *f, const uint8_t *data, uint16_t len, uint32_t now)
 {
-    arisr_msg_t m = { .net = net, .data = data, .len = len, .authenticated = f->sec == ARISR_SEC_GCM,
+    arisr_msg_t m = { .net = net, .data = data, .len = len, .authenticated = f->sec == ARISR_SEC_GCM, .admin = f->opt == ARISR_OPT_ADMIN,
                       .hops = f->ver >= ARISR_VER_3 && f->ttl <= ARISR_TTL_DEFAULT ? (uint8_t)(ARISR_TTL_DEFAULT - f->ttl + 1) : 1 };
     memcpy(m.origin, f->origin, 6);
     memcpy(m.dest, f->dest, 6);
@@ -894,7 +897,7 @@ static void sync_done(arisr_peer_t *p, const arisr_frame_t *f)
 static bool accept(arisr_node_t *n, uint8_t net, const arisr_frame_t *f, const uint8_t *raw, size_t len, uint32_t now)
 {
     arisr_peer_t *p = peer_get(n, net, f->origin, now);
-    bool transit = f->opt == ARISR_OPT_COURIER && is_bcast(f->dest), message = f->opt == ARISR_OPT_DATA || f->opt == ARISR_OPT_COURIER;
+    bool transit = f->opt == ARISR_OPT_COURIER && is_bcast(f->dest), message = is_message(f);
 
     p->heard = now;
     if (f->opt == ARISR_OPT_SYNC && !f->ack_req) {
@@ -955,6 +958,42 @@ static bool accept(arisr_node_t *n, uint8_t net, const arisr_frame_t *f, const u
     return true;
 }
 
+/* ---- change of key --------------------------------------------------------- */
+
+static void swap_keys(arisr_node_t *n)
+{
+    uint8_t *a = (uint8_t *)&n->nets[n->alt_for - 1], *b = (uint8_t *)&n->alt;
+    for (size_t i = 0; i < sizeof n->alt; i++) { uint8_t x = a[i]; a[i] = b[i]; b[i] = x; }
+}
+
+static void change_key(arisr_node_t *n, uint8_t net, uint32_t now)
+{
+    swap_keys(n);
+    memcpy(n->cfg.nets[net].key, n->nets[net].key, 16);
+    n->alt_old = true;
+    n->alt_until = now + ARISR_KEY_GRACE_MS;
+    n->hello_at[net] = now + rnd(n, 3000);              /* spread it */
+    event(n, ARISR_EVT_KEY, kARISR_OK, net, -1, NULL, NULL);
+}
+
+ARISR_ERR arisr_node_next_key(arisr_node_t *n, uint8_t net, const uint8_t key[16])
+{
+    if (net >= n->cfg.n_nets || n->nets[net].sec == ARISR_SEC_NONE) return kARISR_ERR_INVALID_ARGUMENT;
+    if (n->alt_for && n->alt_for != net + 1 && !n->alt_old) return kARISR_ERR_NO_RESOURCES;    /* one change at a time */
+    if (!memcmp(n->nets[net].key, key, 16)) return kARISR_OK;                                  /* already in use */
+    arisr_net_init(&n->alt, n->nets[net].id, key);
+    n->alt_for = (uint8_t)(net + 1);
+    n->alt_old = n->alt_in_use = false;
+    return kARISR_OK;
+}
+
+ARISR_ERR arisr_node_use_next_key(arisr_node_t *n, uint8_t net, uint32_t now)
+{
+    if (net >= n->cfg.n_nets || n->alt_for != net + 1 || n->alt_old) return kARISR_ERR_INVALID_ARGUMENT;
+    change_key(n, net, now);
+    return kARISR_OK;
+}
+
 static void rx_one(arisr_node_t *n, uint8_t net, uint8_t *buf, size_t len, int16_t rssi, int8_t snr, uint32_t now)
 {
     arisr_frame_t f;
@@ -972,6 +1011,14 @@ static void rx_one(arisr_node_t *n, uint8_t net, uint8_t *buf, size_t len, int16
 
     memcpy(raw, buf, len);                              /* decoding decrypts in place, relays need the original */
     e = arisr_frame_decode(&n->nets[net], buf, len, &f);
+    if (e != kARISR_OK && n->alt_for == net + 1) {
+        memcpy(buf, raw, len);
+        if (arisr_frame_decode(&n->alt, buf, len, &f) == kARISR_OK && f.sec == ARISR_SEC_GCM) {
+            e = kARISR_OK;
+            if (n->alt_old) { swap_keys(n); n->alt_in_use = true; }     /* answer it with the key that it has */
+            else change_key(n, net, now);
+        }
+    }
     if (e != kARISR_OK) {
         if (e == kARISR_ERR_AUTH) n->stats.auth_fail++;
         drop(n, e, net, NULL);
@@ -1006,7 +1053,9 @@ static void rx_one(arisr_node_t *n, uint8_t net, uint8_t *buf, size_t len, int16
         /* Only couriers look inside; everybody else just helps to spread it */
         mine = n->cfg.role == ARISR_ROLE_COURIER;
     }
-    if (mine && n->cfg.role != ARISR_ROLE_RELAY && !accept(n, net, &f, raw, len, now)) return;
+    /* A relay has no user: it only takes orders, with their acknowledgements and questions */
+    if (n->cfg.role == ARISR_ROLE_RELAY && f.opt != ARISR_OPT_ADMIN && f.opt != ARISR_OPT_ACK && f.opt != ARISR_OPT_SYNC) mine = false;
+    if (mine && !accept(n, net, &f, raw, len, now)) return;
     if (!only_me && can_forward) forward(n, net, &f, raw, len, now);
 }
 
@@ -1016,6 +1065,7 @@ void arisr_node_rx(arisr_node_t *n, uint8_t *buf, size_t len, int16_t rssi, int8
         for (uint8_t i = 0; i < n->cfg.n_nets; i++)
             if (memcmp(buf, n->nets[i].id, 4) == 0) {
                 rx_one(n, i, buf, len, rssi, snr, now);
+                if (n->alt_in_use) { swap_keys(n); n->alt_in_use = false; }
                 return;
             }
     n->stats.foreign++;                                 /* ghost node or noise: network isolation */
@@ -1109,6 +1159,7 @@ void arisr_node_tx_done(arisr_node_t *n, uint32_t now)
 
 uint32_t arisr_node_poll(arisr_node_t *n, uint32_t now)
 {
+    if (n->alt_for && n->alt_old && DUE(n->alt_until, now)) { memset(&n->alt, 0, sizeof n->alt); n->alt_for = 0; }
     if (n->cfg.role != ARISR_ROLE_REPEATER)
         for (uint8_t i = 0; i < n->cfg.n_nets; i++)
             if (DUE(n->hello_at[i], now)) {

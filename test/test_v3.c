@@ -565,6 +565,78 @@ static void test_freshness_question(void)
     }
 }
 
+static bool has_key(int i, const uint8_t k[16]) { return !memcmp(sim_node(i)->nets[0].key, k, 16); }
+
+static void test_rekey(void)
+{
+    uint8_t key[16] = "the next key";
+    char m[8] = "m00";
+    setup(31, US);
+    for (int i = 0; i < 5; i++) sim_add(i * R_, 0, i == 2 ? RELAY : NODE, 1, 0, 1);
+    sim_add(R_, R_ / 3, NODE, 1, 0, 1);                                    /* 5: stolen, nobody gives it the next key */
+    sim_step(60000);
+    CHECK(arisr_node_use_next_key(sim_node(0), 0, (uint32_t)sim_now()) != kARISR_OK);
+    for (int i = 0; i < 5; i++) CHECK(arisr_node_next_key(sim_node(i), 0, key) == kARISR_OK);
+    sim_step(30000);
+    for (int i = 0; i < 5; i++) CHECK(!has_key(i, key));
+    sim_power(3, 0);                                                       /* off during the change */
+    int sent = 0, got = 0;
+    for (int k = 0; k < 20; k++) {                                         /* the traffic does not stop */
+        if (k == 5) CHECK(arisr_node_use_next_key(sim_node(0), 0, (uint32_t)sim_now()) == kARISR_OK);
+        m[1] = (char)('0' + k / 10); m[2] = (char)('0' + k % 10);
+        text(k & 1, !(k & 1), m, ARISR_SEND_RELIABLE);
+        sim_step(1500);
+        sent++; got += messages(!(k & 1), m, NULL);
+    }
+    CHECK(got == sent);
+    CHECK(has_key(0, key) && has_key(1, key) && has_key(2, key) && !has_key(4, key) && !has_key(5, key));
+    sim_power(3, 1);
+    CHECK(arisr_node_next_key(sim_node(3), 0, key) == kARISR_OK);          /* the module had stored it */
+    sim_step(90000);
+    CHECK(has_key(3, key) && has_key(4, key) && !has_key(5, key));
+    text(0, 4, "far", ARISR_SEND_RELIABLE);
+    sim_step(8000);
+    CHECK(messages(4, "far", NULL) == 1);
+    text(5, 0, "grace", ARISR_SEND_RELIABLE);                              /* the previous key still works for a while */
+    sim_step(8000);
+    CHECK(messages(0, "grace", NULL) == 1 && has_key(0, key));
+    for (int i = 0; i < 40; i++) sim_step(100000);
+    for (int i = 0; i < 5; i++) CHECK(sim_node(i)->alt_for == 0);
+    text(5, 0, "stolen", ARISR_SEND_RELIABLE);
+    sim_step(20000);
+    text(0, -1, "secret", 0);
+    sim_step(5000);
+    text(0, 4, "after", ARISR_SEND_RELIABLE);
+    sim_step(8000);
+    CHECK(messages(0, "stolen", NULL) == 0);
+    CHECK(messages(5, "secret", NULL) == 0);
+    CHECK(messages(1, "secret", NULL) == 1);
+    CHECK(messages(4, "after", NULL) == 1);
+}
+
+static void test_admin(void)
+{
+    uint8_t k[16] = "admin", other[16] = "other", mac[6] = { 2, 1, 1, 1, 1, 1 }, m2[6] = { 2, 1, 1, 1, 1, 2 }, b[40], c[40];
+    uint64_t s = 0;
+    size_t n = arisr_admin_seal(k, false, mac, 0x123456789ABCull, (const uint8_t *)"order", 5, b);
+    CHECK(n == 5 + ARISR_ADMIN_EXTRA && memcmp(b + 6, "order", 5));
+#define OPEN(key, dir, who, len) (memcpy(c, b, n), arisr_admin_open(key, dir, who, c, len, &s))
+    CHECK(OPEN(k, false, mac, n) == 5 && !memcmp(c + 6, "order", 5) && s == 0x123456789ABCull);
+    CHECK(OPEN(other, false, mac, n) < 0 && OPEN(k, true, mac, n) < 0 && OPEN(k, false, m2, n) < 0 && OPEN(k, false, mac, n - 1) < 0 && OPEN(k, false, mac, 3) < 0);
+    for (size_t i = 0; i < n * 8; i++) { b[i / 8] ^= (uint8_t)(1 << (i & 7)); CHECK(OPEN(k, false, mac, n) < 0); b[i / 8] ^= (uint8_t)(1 << (i & 7)); }
+#undef OPEN
+    setup(32, US);                                                         /* a relay has no user, but it takes orders */
+    for (int i = 0; i < 3; i++) sim_add(i * R_, 0, i == 1 ? RELAY : NODE, 1, 0, 1);
+    sim_step(30000);
+    text(0, 1, "user", ARISR_SEND_RELIABLE);
+    text(0, 1, "order", ARISR_SEND_RELIABLE | ARISR_SEND_ADMIN);
+    sim_step(15000);
+    CHECK(messages(1, "user", NULL) == 0 && messages(1, "order", NULL) == 1);
+    CHECK(text(1, 0, "x", ARISR_SEND_RELIABLE) < 0 && text(1, 0, "done", ARISR_SEND_RELIABLE | ARISR_SEND_ADMIN) >= 0);
+    sim_step(8000);
+    CHECK(messages(0, "done", NULL) == 1 && sim_node(1)->tx[0].used == false);
+}
+
 static void test_reboot_nonce(void)
 {
     /* a node that reboots must never reuse a counter: GCM would collapse */
@@ -663,7 +735,7 @@ int main(int argc, char **argv)
     RUN(test_roundtrip); RUN(test_tamper); RUN(test_legacy); RUN(test_fuzz); RUN(test_airtime);
     RUN(test_point_to_point); RUN(test_isolation); RUN(test_mesh_line); RUN(test_repeater); RUN(test_self_healing);
     RUN(test_fragmentation); RUN(test_multicast_urgent); RUN(test_courier); RUN(test_courier_journey); RUN(test_replay); RUN(test_replay_after_restart); RUN(test_replay_forgotten_peer);
-    RUN(test_replay_ack); RUN(test_freshness_question); RUN(test_reboot_nonce);
+    RUN(test_replay_ack); RUN(test_freshness_question); RUN(test_rekey); RUN(test_admin); RUN(test_reboot_nonce);
     RUN(test_duty_cycle); RUN(test_large_mesh); RUN(test_dense_duty);
     printf("%d checks, %d failures\n", checks, fails);
     return fails != 0;

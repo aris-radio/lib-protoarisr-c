@@ -9,6 +9,7 @@
 #ifndef ARISR_SEC_H
 #define ARISR_SEC_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "lib_arisr_aes.h"
@@ -42,6 +43,15 @@ void arisr_cmac(const uint8_t key[16], const uint8_t *msg, size_t len, uint8_t m
 
 /** SP 800-108 KDF in counter mode over CMAC. label is a C string. */
 void arisr_kdf(const uint8_t key[16], const char *label, const uint8_t ctx[4], uint8_t out[16]);
+
+/**
+ * Orders for one module, sealed with the administration key that only that module and its owner know: SERIAL(6) body TAG(8).
+ * mac is the module that receives the orders, also in its answers. serial must grow with each order.
+ * out needs len + ARISR_ADMIN_EXTRA bytes. open works in place and returns the length of the body, which starts at msg + 6, or -1.
+ */
+#define ARISR_ADMIN_EXTRA (6 + ARISR_GCM_TAG)
+size_t arisr_admin_seal(const uint8_t key[16], bool answer, const uint8_t mac[6], uint64_t serial, const uint8_t *body, size_t len, uint8_t *out);
+int    arisr_admin_open(const uint8_t key[16], bool answer, const uint8_t mac[6], uint8_t *msg, size_t len, uint64_t *serial);
 
 /** In place encryption. tag receives ARISR_GCM_TAG bytes. */
 void arisr_gcm_seal(const arisr_net_t *net, const uint8_t nonce[ARISR_GCM_NONCE],
