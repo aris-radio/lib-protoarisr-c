@@ -46,6 +46,9 @@ extern "C" {
 #define ARISR_SEEN       48
 #endif
 
+#ifndef ARISR_KEY_GRACE_MS
+#define ARISR_KEY_GRACE_MS 3600000u
+#endif
 /* How long a node or a courier keeps trying to hand over a message that travels between networks */
 #ifndef ARISR_CUSTODY_MS
 #define ARISR_CUSTODY_MS (24u * 3600u * 1000u)
@@ -88,6 +91,7 @@ typedef struct {
     uint8_t  origin[6], dest[6];
     uint8_t  origin_net[4];    /* differs from the local network if a courier brought it */
     bool     authenticated;
+    bool     admin;            /* sent with ARISR_SEND_ADMIN: for the module, not for its user */
     uint8_t  hops;
     const uint8_t *data;
     uint16_t len;
@@ -96,7 +100,8 @@ typedef struct {
 typedef enum {
     ARISR_EVT_TX, ARISR_EVT_RX, ARISR_EVT_DROP, ARISR_EVT_FORWARD, ARISR_EVT_DELIVERED,
     ARISR_EVT_ACKED, ARISR_EVT_RETRY, ARISR_EVT_SENT, ARISR_EVT_FAILED, ARISR_EVT_PEER, ARISR_EVT_ROUTE,
-    ARISR_EVT_COURIER
+    ARISR_EVT_COURIER,
+    ARISR_EVT_KEY              /* the network has moved to the next key: store it as the current one */
 } arisr_evt_type_t;
 
 typedef struct {
@@ -132,15 +137,20 @@ typedef struct {
     uint32_t srtt, rttvar;     /* 0 = no sample yet */
     uint32_t ctr_top;          /* replay window */
     uint64_t ctr_mask;
+    bool     synced;           /* the window starts at a counter proved to be recent: its messages can be accepted */
+    uint8_t  ask_try;
+    uint32_t ask_ctr, ask_at;  /* question on its way, 0 = none */
 } arisr_peer_t;
 
 typedef struct {
     bool     used, courier, ack_req, urgent, broadcast;
+    bool     no_rtt;           /* the destination had to ask first: its answer says nothing about the path */
     uint8_t  state, net, id, seq, n_dest, attempt, acked;
     uint8_t  dest[ARISR_MAX_DESTS][6];
     uint16_t acked_mask, len;
     int      handle;
     uint32_t counter, sent_at, deadline, since;
+    uint8_t  opt;
     uint16_t tries;            /* of a courier message: not limited to ARISR_MAX_ATTEMPTS */
     uint8_t  data[ARISR_MAX_MSG];
 } arisr_tx_t;
@@ -175,17 +185,26 @@ typedef struct {
     const arisr_ops_t *ops;
     void *ctx;
     arisr_net_t  nets[ARISR_MAX_NETS];
+    arisr_net_t  alt;          /* another key of nets[alt_for - 1]: the next one or, after the change, the previous one */
+    uint8_t      alt_for;      /* 0 = none */
+    bool         alt_old, alt_in_use;
+    uint32_t     alt_until;    /* the previous key is forgotten */
     arisr_peer_t peers[ARISR_MAX_PEERS];
     arisr_tx_t   tx[ARISR_TX_SLOTS];
     arisr_rx_t   rx[ARISR_RX_SLOTS];
     arisr_air_t  air[ARISR_AIRQ];
     uint32_t seen[ARISR_SEEN];
+    struct { uint32_t ctr, at; } sent[8];              /* our last messages, for whoever asks */
+    uint8_t  sent_at;
+    struct { bool used; uint8_t net; uint16_t len; uint32_t at; uint8_t buf[ARISR_MTU]; } held;    /* waiting for an answer */
     uint8_t  seen_at;
     uint8_t  next_id, seqno;
     int      next_handle;
     int      on_air;           /* index in air[], -1 = radio idle */
     uint32_t on_air_until;
     uint32_t counter, counter_limit;
+    uint32_t clock;            /* highest counter heard: ours follow it */
+    uint32_t floor;            /* what we may have accepted and forgotten is below */
     uint32_t hello_at[ARISR_MAX_NETS], hello_last[ARISR_MAX_NETS];
     bool     hello_urgent;
     uint8_t  hello_from, hello_rounds;                 /* next route to announce; beacons to announce them all */
@@ -198,7 +217,8 @@ typedef struct {
 ARISR_ERR arisr_node_init(arisr_node_t *n, const arisr_node_cfg_t *cfg, const arisr_ops_t *ops, void *ctx,
                           uint32_t counter, uint32_t now);
 
-enum { ARISR_SEND_RELIABLE = 1, ARISR_SEND_URGENT = 2 /* reliable towards every destination */ };
+enum { ARISR_SEND_RELIABLE = 1, ARISR_SEND_URGENT = 2 /* reliable towards every destination */,
+       ARISR_SEND_ADMIN = 4 /* one chunk between modules: also reaches relays */ };
 
 /**
  * Queues a message. dests is an array of n_dest MAC addresses; FF:FF:FF:FF:FF:FF broadcasts.
@@ -210,6 +230,14 @@ int arisr_node_send(arisr_node_t *n, uint8_t net, const uint8_t (*dests)[6], uin
 /** Sends to a node of another network through any courier in range (custody transfer). */
 int arisr_node_send_courier(arisr_node_t *n, uint8_t net, const uint8_t dst_net[4], const uint8_t dest[6],
                             const uint8_t *data, uint16_t len, uint32_t now);
+
+/**
+ * Change of key without stopping the network. Every node gets the next key with arisr_node_next_key() and goes on using the
+ * current one. Then one of them calls arisr_node_use_next_key(): the others change as soon as they hear it (ARISR_EVT_KEY) and
+ * still understand the previous key for ARISR_KEY_GRACE_MS. A repeater has to be configured again: it does not receive messages.
+ */
+ARISR_ERR arisr_node_next_key(arisr_node_t *n, uint8_t net, const uint8_t key[16]);
+ARISR_ERR arisr_node_use_next_key(arisr_node_t *n, uint8_t net, uint32_t now);
 
 /** buf is modified (decrypted in place). */
 void arisr_node_rx(arisr_node_t *n, uint8_t *buf, size_t len, int16_t rssi, int8_t snr, uint32_t now);

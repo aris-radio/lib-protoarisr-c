@@ -155,3 +155,42 @@ void arisr_net_init(arisr_net_t *net, const uint8_t id[4], const uint8_t key[16]
     AES_init_ctx(&net->gcm, d);
     ecb(&net->gcm, net->h);
 }
+
+/* ---- administration ------------------------------------------------------ */
+
+static void admin_net(arisr_net_t *n, const uint8_t key[16], bool answer, const uint8_t serial[6], uint8_t nonce[ARISR_GCM_NONCE])
+{
+    static const uint8_t none[4];
+    uint8_t k[16];
+    arisr_kdf(key, "ARISR3-ADM", none, k);
+    AES_init_ctx(&n->gcm, k);
+    memset(n->h, 0, 16);
+    AES_ECB_encrypt(&n->gcm, n->h);
+    memset(nonce, 0, ARISR_GCM_NONCE);
+    nonce[0] = answer;
+    memcpy(nonce + 6, serial, 6);
+}
+
+size_t arisr_admin_seal(const uint8_t key[16], bool answer, const uint8_t mac[6], uint64_t serial, const uint8_t *body, size_t len, uint8_t *out)
+{
+    arisr_net_t n;
+    uint8_t nonce[ARISR_GCM_NONCE];
+    for (int i = 0; i < 6; i++) out[i] = (uint8_t)(serial >> (40 - 8 * i));
+    memcpy(out + 6, body, len);
+    admin_net(&n, key, answer, out, nonce);
+    arisr_gcm_seal(&n, nonce, mac, 6, out + 6, len, out + 6 + len);
+    return len + ARISR_ADMIN_EXTRA;
+}
+
+int arisr_admin_open(const uint8_t key[16], bool answer, const uint8_t mac[6], uint8_t *msg, size_t len, uint64_t *serial)
+{
+    arisr_net_t n;
+    uint8_t nonce[ARISR_GCM_NONCE];
+    if (len < ARISR_ADMIN_EXTRA) return -1;
+    len -= ARISR_ADMIN_EXTRA;
+    admin_net(&n, key, answer, msg, nonce);
+    if (arisr_gcm_open(&n, nonce, mac, 6, msg + 6, len, msg + 6 + len) != kARISR_OK) return -1;
+    *serial = 0;
+    for (int i = 0; i < 6; i++) *serial = *serial << 8 | msg[i];
+    return (int)len;
+}
