@@ -56,7 +56,7 @@ Sending without pause is more than the band allows, and about a third is lost.
 
 ## State
 
-Tested with unit tests, fuzzing, simulation and, inside the firmware, in emulated boards. **Not measured yet on real radio.**
+Tested with unit tests, fuzzing, simulation and, inside the firmware, in emulated boards. [State of each part](https://aris-radio.github.io/documentation/status.html).
 
 > [!WARNING]
 > The original functions `ARISR_proto_parse` and `ARISR_proto_recv` trust the sizes written in what they receive. With data from the radio use
