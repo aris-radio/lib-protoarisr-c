@@ -614,6 +614,60 @@ static void test_rekey(void)
     CHECK(messages(4, "after", NULL) == 1);
 }
 
+static void test_other_radio(void)     /* the network does not depend on LoRa */
+{
+    CHECK(arisr_phy_fsk50.airtime_us(60) == 11520 && arisr_airtime_us(7, 125000, 5, 60) > 9 * 11520);
+    sim_reset(33, 7, 0, 290, 10000);
+    int lora = sim_range_m();
+    sim_reset(33, 0, 0, 290, 10000);                                       /* EU868, with its duty cycle */
+    R_ = sim_range_m() * 7 / 10;
+    CHECK(sim_range_m() < lora / 2 && sim_range_m() > lora / 6);           /* faster, but it does not reach as far */
+    for (int i = 0; i < 5; i++) sim_add(i * R_, 0, i & 1 ? RELAY : NODE, 1, 0, 1);
+    sim_step(60000);
+    CHECK(sim_route_metric(0, 4) >= 4);
+    static uint8_t big[900];
+    for (int i = 0; i < 900; i++) big[i] = (uint8_t)(i * 7);
+    int from = sim_event_count(), got = 0;
+    CHECK(sim_send(0, 4, big, 900, ARISR_SEND_RELIABLE) >= 0);
+    for (int k = 0; k < 40 && !got; k++) {
+        sim_step(100);
+        for (; from < sim_event_count(); from++) if (sim_event(from)->type == SIM_EVT_MESSAGE && sim_event(from)->node == 4) got = sim_event(from)->id == (int)sim_hash(big, 900);
+    }
+    CHECK(got);                                                            /* 900 bytes over 4 hops in less than 4 s */
+}
+
+static int typed(int node, int type, const char *body)
+{
+    int c = 0;
+    for (int i = sim_event_count() > SIM_EVENTS ? sim_event_count() - SIM_EVENTS : 0; i < sim_event_count(); i++) {
+        sim_event_t *e = sim_event(i);
+        c += e->type == SIM_EVT_MESSAGE && e->node == node && e->opt == type && e->len == (int)strlen(body) && !memcmp(e->raw, body, strlen(body));
+    }
+    return c;
+}
+
+static void test_typed(void)
+{
+    static uint8_t b[602] = { 0x01, 0x23 };
+    setup(34, US);
+    for (int i = 0; i < 3; i++) sim_add(i * R_, 0, NODE, 1, 0, 1);
+    sim_step(30000);
+    CHECK(sim_send(0, 2, (const uint8_t *)"\x01\x23maker", 7, ARISR_SEND_RELIABLE | ARISR_SEND_TYPED) >= 0);
+    sim_step(3000);
+    CHECK(sim_send(0, -1, (const uint8_t *)"\x00\x01", 2, ARISR_SEND_TYPED) >= 0);
+    CHECK(sim_send(0, 2, b, 1, ARISR_SEND_TYPED) < 0);
+    sim_step(3000);
+    text(0, 2, "plain", ARISR_SEND_RELIABLE);
+    sim_step(3000);
+    CHECK(typed(2, 0x123, "maker") == 1 && typed(1, 1, "") == 1 && typed(2, 1, "") == 1 && typed(2, 0, "plain") == 1);
+    for (int i = 2; i < 602; i++) b[i] = (uint8_t)i;
+    CHECK(sim_send(0, 2, b, 602, ARISR_SEND_RELIABLE | ARISR_SEND_TYPED) >= 0);
+    int from = sim_event_count(), got = 0;
+    sim_step(8000);
+    for (int i = from; i < sim_event_count(); i++) got += sim_event(i)->type == SIM_EVT_MESSAGE && sim_event(i)->node == 2 && sim_event(i)->opt == 0x123 && sim_event(i)->id == (int)sim_hash(b + 2, 600);
+    CHECK(got == 1);
+}
+
 static void test_admin(void)
 {
     uint8_t k[16] = "admin", other[16] = "other", mac[6] = { 2, 1, 1, 1, 1, 1 }, m2[6] = { 2, 1, 1, 1, 1, 2 }, b[40], c[40];
@@ -735,7 +789,7 @@ int main(int argc, char **argv)
     RUN(test_roundtrip); RUN(test_tamper); RUN(test_legacy); RUN(test_fuzz); RUN(test_airtime);
     RUN(test_point_to_point); RUN(test_isolation); RUN(test_mesh_line); RUN(test_repeater); RUN(test_self_healing);
     RUN(test_fragmentation); RUN(test_multicast_urgent); RUN(test_courier); RUN(test_courier_journey); RUN(test_replay); RUN(test_replay_after_restart); RUN(test_replay_forgotten_peer);
-    RUN(test_replay_ack); RUN(test_freshness_question); RUN(test_rekey); RUN(test_admin); RUN(test_reboot_nonce);
+    RUN(test_replay_ack); RUN(test_freshness_question); RUN(test_rekey); RUN(test_admin); RUN(test_other_radio); RUN(test_typed); RUN(test_reboot_nonce);
     RUN(test_duty_cycle); RUN(test_large_mesh); RUN(test_dense_duty);
     printf("%d checks, %d failures\n", checks, fails);
     return fails != 0;

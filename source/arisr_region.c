@@ -33,6 +33,9 @@ uint32_t arisr_airtime_us(uint8_t sf, uint32_t bw_hz, uint8_t cr, uint16_t len)
     return sym_us * 12 + sym_us / 4 + n * sym_us;            /* 8 + 4.25 preamble symbols */
 }
 
+static uint32_t fsk50_us(uint16_t len) { return (5u + 4 + 1 + len + 2) * 160u; }
+const arisr_phy_t arisr_phy_fsk50 = { "FSK50", fsk50_us, 8 * 4 };
+
 int16_t arisr_snr_floor_q4(uint8_t sf)
 {
     return (int16_t)(-20 - 10 * (sf - 6));                   /* -5 dB at SF6, 2.5 dB per step */

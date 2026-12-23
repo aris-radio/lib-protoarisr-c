@@ -25,10 +25,11 @@ static bool same(const uint8_t *a, const uint8_t *b) { return memcmp(a, b, 6) ==
 static bool is_bcast(const uint8_t *m) { return same(m, ARISR_BROADCAST); }
 static uint32_t rnd(arisr_node_t *n, uint32_t max) { return max ? n->ops->random(n->ctx) % max : 0; }
 
-static uint32_t airtime_ms(const arisr_node_t *n, size_t len)
+static uint32_t airtime_us(const arisr_node_cfg_t *c, size_t len)
 {
-    return arisr_airtime_us(n->cfg.sf, n->cfg.bw_hz, n->cfg.cr, (uint16_t)len) / 1000 + 1;
+    return c->phy ? c->phy->airtime_us((uint16_t)len) : arisr_airtime_us(c->sf, c->bw_hz, c->cr, (uint16_t)len);
 }
+static uint32_t airtime_ms(const arisr_node_t *n, size_t len) { return airtime_us(&n->cfg, len) / 1000 + 1; }
 
 /* Size of an acknowledgement in the worst case: relayed and with next hop */
 #define ACK_BYTES 66                /* 36 + data(6 + 4 + 1 + 8 -> 24) + 6 */
@@ -51,7 +52,7 @@ static void drop(arisr_node_t *n, ARISR_ERR err, uint8_t net, const arisr_frame_
     event(n, ARISR_EVT_DROP, err, net, -1, f ? f->origin : NULL, f);
 }
 
-static bool is_message(const arisr_frame_t *f) { return f->opt == ARISR_OPT_DATA || f->opt == ARISR_OPT_COURIER || f->opt == ARISR_OPT_ADMIN; }
+static bool is_message(const arisr_frame_t *f) { return f->opt == ARISR_OPT_DATA || f->opt == ARISR_OPT_COURIER || f->opt == ARISR_OPT_ADMIN || f->opt == ARISR_OPT_TYPED; }
 
 /* ---- counters ------------------------------------------------------------ */
 
@@ -171,7 +172,7 @@ static uint32_t route_life(const arisr_node_t *n) { return hello_period(n) * 7 /
 
 static uint8_t link_cost(const arisr_node_t *n, int8_t snr)
 {
-    int margin_q4 = 4 * snr - arisr_snr_floor_q4(n->cfg.sf);
+    int margin_q4 = 4 * snr - (n->cfg.phy ? n->cfg.phy->floor_q4 : arisr_snr_floor_q4(n->cfg.sf));
     /* Two solid hops must beat one at the edge of the range, where every other chunk is lost */
     return margin_q4 >= 40 ? 1 : margin_q4 >= 24 ? 2 : margin_q4 >= 16 ? 5 : margin_q4 >= 8 ? 9 : 16;
 }
@@ -496,6 +497,7 @@ static int queue_msg(arisr_node_t *n, uint8_t net, const uint8_t (*dests)[6], ui
     arisr_tx_t *t = NULL;
     if (net >= n->cfg.n_nets || !n_dest || n_dest > ARISR_MAX_DESTS || (len && !data)) return -(int)kARISR_ERR_INVALID_ARGUMENT;
     if ((n->cfg.role == ARISR_ROLE_RELAY && !(flags & ARISR_SEND_ADMIN)) || n->cfg.role == ARISR_ROLE_REPEATER) return -(int)kARISR_ERR_ROLE;
+    if ((flags & ARISR_SEND_TYPED) && len < 2) return -(int)kARISR_ERR_INVALID_ARGUMENT;
     if ((uint32_t)len + hdr_len > ARISR_MAX_MSG) return -(int)kARISR_ERR_BUFFER_OVERFLOW;
     for (int i = 0; i < ARISR_TX_SLOTS && !t; i++) if (!n->tx[i].used) t = &n->tx[i];
     if (!t) return -(int)kARISR_ERR_NO_RESOURCES;
@@ -509,7 +511,7 @@ static int queue_msg(arisr_node_t *n, uint8_t net, const uint8_t (*dests)[6], ui
     if (len) memcpy(t->data + hdr_len, data, len);
     t->net = net;
     t->courier = hdr_len != 0;
-    t->opt = t->courier ? ARISR_OPT_COURIER : flags & ARISR_SEND_ADMIN ? ARISR_OPT_ADMIN : ARISR_OPT_DATA;
+    t->opt = t->courier ? ARISR_OPT_COURIER : flags & ARISR_SEND_ADMIN ? ARISR_OPT_ADMIN : flags & ARISR_SEND_TYPED ? ARISR_OPT_TYPED : ARISR_OPT_DATA;
     t->broadcast = is_bcast(dests[0]);
     t->urgent = (flags & ARISR_SEND_URGENT) && n_dest > 1;
     t->ack_req = t->courier || (!t->broadcast && (flags & (ARISR_SEND_RELIABLE | ARISR_SEND_URGENT)));
@@ -722,6 +724,13 @@ static void deliver(arisr_node_t *n, uint8_t net, const arisr_frame_t *f, const 
         memcpy(m.dest, dst, 6);
         m.data = data + COURIER_HDR + 6;
         m.len = (uint16_t)(len - COURIER_HDR - 6);
+    }
+    if (f->opt == ARISR_OPT_TYPED) {
+        if (len < 2) return;
+        m.typed = true;
+        m.type = (uint16_t)(data[0] << 8 | data[1]);
+        m.data = data + 2;
+        m.len = (uint16_t)(len - 2);
     }
     n->stats.delivered++;
     event(n, ARISR_EVT_DELIVERED, kARISR_OK, net, -1, m.origin, f);
@@ -1107,7 +1116,7 @@ static void air_run(arisr_node_t *n, uint32_t now)
         if (p && ++p->hop_fail >= 2) { p->hop_fail = 0; link_broken(n, net, next, now); }
         return;
     }
-    uint32_t us = arisr_airtime_us(n->cfg.sf, n->cfg.bw_hz, n->cfg.cr, a->len);
+    uint32_t us = airtime_us(&n->cfg, a->len);
     if (duty_limited(n)) {
         duty_refill(n, now);
         if (n->duty_us < us) {
@@ -1186,7 +1195,7 @@ ARISR_ERR arisr_node_init(arisr_node_t *n, const arisr_node_cfg_t *cfg, const ar
                           uint32_t counter, uint32_t now)
 {
     if (!cfg->n_nets || cfg->n_nets > ARISR_MAX_NETS || !ops->radio_send || !ops->random || !ops->reserve_counters ||
-        !ops->on_message || !arisr_airtime_us(cfg->sf, cfg->bw_hz, cfg->cr, 10))
+        !ops->on_message || !airtime_us(cfg, 10))
         return kARISR_ERR_INVALID_ARGUMENT;
     if (is_bcast(cfg->mac) || (cfg->mac[0] & 1)) return kARISR_ERR_NULL_ORIGIN;         /* must be unicast */
     if (cfg->role == ARISR_ROLE_COURIER && cfg->n_nets < 2) return kARISR_ERR_ROLE;

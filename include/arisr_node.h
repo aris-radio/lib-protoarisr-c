@@ -18,6 +18,7 @@
 #define ARISR_NODE_H
 
 #include "arisr_frame.h"
+#include "arisr_region.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -84,6 +85,7 @@ typedef struct {
     uint8_t  sf, cr;
     uint32_t bw_hz;
     uint16_t duty_permille;    /* 0 or 1000 = unlimited */
+    const arisr_phy_t *phy;    /* NULL = LoRa with the sf, bw_hz and cr above */
 } arisr_node_cfg_t;
 
 typedef struct {
@@ -91,6 +93,8 @@ typedef struct {
     uint8_t  origin[6], dest[6];
     uint8_t  origin_net[4];    /* differs from the local network if a courier brought it */
     bool     authenticated;
+    bool     typed;            /* sent with ARISR_SEND_TYPED: `type` says how to read the data */
+    uint16_t type;             /* ARISR_TYPE_* */
     bool     admin;            /* sent with ARISR_SEND_ADMIN: for the module, not for its user */
     uint8_t  hops;
     const uint8_t *data;
@@ -218,7 +222,11 @@ ARISR_ERR arisr_node_init(arisr_node_t *n, const arisr_node_cfg_t *cfg, const ar
                           uint32_t counter, uint32_t now);
 
 enum { ARISR_SEND_RELIABLE = 1, ARISR_SEND_URGENT = 2 /* reliable towards every destination */,
-       ARISR_SEND_ADMIN = 4 /* one chunk between modules: also reaches relays */ };
+       ARISR_SEND_ADMIN = 4 /* one chunk between modules: also reaches relays */,
+       ARISR_SEND_TYPED = 8 /* the first two bytes of the data are its type */ };
+
+/* Types: 1 to 0x00FF belong to the standard, 0x0100 to 0xFEFF are given to manufacturers, 0xFF00 and above are free for experiments */
+enum { ARISR_TYPE_MEASURES = 1, ARISR_TYPE_COMMANDS = 2, ARISR_TYPE_MAKER = 0x0100, ARISR_TYPE_EXPERIMENT = 0xFF00 };
 
 /**
  * Queues a message. dests is an array of n_dest MAC addresses; FF:FF:FF:FF:FF:FF broadcasts.
