@@ -116,12 +116,14 @@ typedef struct {
 
 typedef struct {
     bool     used, neighbour, authenticated;
+    bool     news;             /* changed since we last announced it */
     uint8_t  net, role, metric, seqno;
     uint8_t  mac[6], next[6];
-    int8_t   snr;
+    uint8_t  hop_fail;         /* consecutive chunks this neighbour did not take over */
+    int8_t   snr;              /* smoothed; missed beacons lower it */
     int16_t  rssi;
     int32_t  lat_e7, lon_e7;
-    uint32_t heard, route_until;
+    uint32_t heard, hello, route_until;
     uint32_t srtt, rttvar;     /* 0 = no sample yet */
     uint32_t ctr_top;          /* replay window */
     uint64_t ctr_mask;
@@ -149,7 +151,9 @@ typedef struct {
 
 typedef struct {
     bool     used, flood;
-    uint8_t  net, dups;
+    bool     confirm;          /* repeat until the next hop is heard passing it on */
+    uint8_t  net, dups, sent;
+    uint8_t  next[6];
     int8_t   tx_slot;          /* message slot waiting for this chunk, -1 if none */
     uint16_t len;
     uint32_t at, seen;
@@ -178,6 +182,8 @@ typedef struct {
     uint32_t counter, counter_limit;
     uint32_t hello_at[ARISR_MAX_NETS], hello_last[ARISR_MAX_NETS];
     bool     hello_urgent;
+    uint8_t  hello_from, hello_rounds;                 /* next route to announce; beacons to announce them all */
+    uint32_t hello_gap;        /* least time between beacons allowed by the duty cycle */
     uint32_t duty_us, duty_at, hold_until;
     arisr_stats_t stats;
 } arisr_node_t;

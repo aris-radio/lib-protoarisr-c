@@ -470,6 +470,31 @@ static void test_large_mesh(void)
     CHECK(sent > 30 && got * 100 >= sent * (ARISR_MAX_PEERS >= 100 ? 90 : 60));
 }
 
+static void test_dense_duty(void)
+{
+    /* 60 nodes in a 1 % duty cycle band: beacons alone must not use up the airtime */
+    uint32_t r = 5;
+    setup(4, ARISR_EU868);
+    for (int i = 0; i < 60; i++) {
+        sim_add((i % 11) * R_ * 3 / 4 + (int)(R() % (unsigned)(R_ / 5)), i / 11 * R_ * 3 / 4 + (int)(R() % (unsigned)(R_ / 5)), NODE, 1, 0, 1);
+        sim_node(i)->cfg.hello_ms = 60000;
+    }
+    sim_step(400000);
+    int sent = 0, got = 0;
+    for (int i = 0; i < 25; i++) {
+        int a = (int)(R() % 60), b = (int)(R() % 60);
+        char m[16];
+        snprintf(m, sizeof m, "duty-%d", i);
+        if (a == b || text(a, b, m, ARISR_SEND_RELIABLE) < 0) continue;
+        sent++;
+        int ok = 0;
+        for (int k = 0; k < 30; k++) { sim_step(1000); ok |= messages(b, m, NULL) > 0; }     /* faster than this is beyond 1 % */
+        got += ok;
+    }
+    printf("     60 nodes at 1 %%: %d/%d delivered\n", got, sent);
+    CHECK(sent > 15 && got * 100 >= sent * (ARISR_MAX_PEERS >= 60 ? 90 : 50));
+}
+
 int main(int argc, char **argv)
 {
     only = argc > 1 ? argv[1] : NULL;
@@ -477,7 +502,7 @@ int main(int argc, char **argv)
     RUN(test_roundtrip); RUN(test_tamper); RUN(test_legacy); RUN(test_fuzz); RUN(test_airtime);
     RUN(test_point_to_point); RUN(test_isolation); RUN(test_mesh_line); RUN(test_repeater); RUN(test_self_healing);
     RUN(test_fragmentation); RUN(test_multicast_urgent); RUN(test_courier); RUN(test_replay); RUN(test_reboot_nonce);
-    RUN(test_duty_cycle); RUN(test_large_mesh);
+    RUN(test_duty_cycle); RUN(test_large_mesh); RUN(test_dense_duty);
     printf("%d checks, %d failures\n", checks, fails);
     return fails != 0;
 }

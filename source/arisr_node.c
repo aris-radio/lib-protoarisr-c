@@ -30,6 +30,7 @@ static uint32_t airtime_ms(const arisr_node_t *n, size_t len)
 
 /* Size of an acknowledgement in the worst case: relayed and with next hop */
 #define ACK_BYTES 66                /* 36 + data(6 + 4 + 1 + 8 -> 24) + 6 */
+#define HOP_SENDS 3                 /* transmissions of a chunk by each hop */
 #define HELLO_MS(n) ((n)->cfg.hello_ms)
 
 static void event(arisr_node_t *n, arisr_evt_type_t t, ARISR_ERR err, uint8_t net, int handle,
@@ -136,16 +137,27 @@ static void ctr_mark(arisr_peer_t *p, uint32_t ctr)
     }
 }
 
+/* Beacons may take half of the duty cycle: the rest belongs to the messages. In a dense network a beacon
+ * is long, so that they are spaced out and routes have to live longer. */
+static uint32_t hello_period(const arisr_node_t *n)
+{
+    return HELLO_MS(n) > n->hello_gap ? HELLO_MS(n) : n->hello_gap;
+}
+
+static uint32_t route_life(const arisr_node_t *n) { return hello_period(n) * 7 / 2 * (n->hello_rounds ? n->hello_rounds : 1); }
+
 static uint8_t link_cost(const arisr_node_t *n, int8_t snr)
 {
     int margin_q4 = 4 * snr - arisr_snr_floor_q4(n->cfg.sf);
-    return margin_q4 >= 40 ? 1 : margin_q4 >= 20 ? 2 : margin_q4 >= 8 ? 4 : 8;
+    /* Two solid hops must beat one at the edge of the range, where every other chunk is lost */
+    return margin_q4 >= 40 ? 1 : margin_q4 >= 24 ? 2 : margin_q4 >= 16 ? 5 : margin_q4 >= 8 ? 9 : 16;
 }
 
 static void hello_soon(arisr_node_t *n, uint32_t now, uint32_t spread)
 {
     for (int i = 0; i < n->cfg.n_nets; i++) {
-        uint32_t at = now + airtime_ms(n, 100) + rnd(n, spread), gap = n->hello_last[i] + HELLO_MS(n) / 10;
+        uint32_t at = now + airtime_ms(n, 100) + rnd(n, spread), gap = n->hello_last[i];
+        gap += HELLO_MS(n) / 10 > n->hello_gap ? HELLO_MS(n) / 10 : n->hello_gap;
         if (LATER(gap, at)) at = gap + rnd(n, spread);  /* at most ten triggered beacons per period */
         if (LATER(n->hello_at[i], at)) n->hello_at[i] = at;
     }
@@ -160,6 +172,7 @@ static void link_broken(arisr_node_t *n, uint8_t net, const uint8_t *next, uint3
         if (!route_ok(p, now) || !p->used || p->net != net || !same(p->next, next)) continue;
         p->metric = ARISR_METRIC_INF;
         p->neighbour = false;
+        p->news = true;
         p->seqno++;                                     /* odd: broken by an intermediary (DSDV) */
         changed = true;
         event(n, ARISR_EVT_ROUTE, kARISR_OK, net, -1, p->mac, NULL);
@@ -201,7 +214,58 @@ static arisr_air_t *air_alloc(arisr_node_t *n)
             n->air[i].tx_slot = -1;
             return &n->air[i];
         }
+    for (int i = 0; i < ARISR_AIRQ; i++)                /* already sent once, only waiting for its confirmation */
+        if (n->air[i].confirm && n->air[i].sent && i != n->on_air) {
+            n->air[i].used = false;
+            return air_alloc(n);
+        }
     return NULL;
+}
+
+/* ---- hop by hop reliability ------------------------------------------------ */
+/* A relay that passes a chunk on is heard by whoever gave it to it: that is the confirmation,
+ * no extra traffic needed. The last hop is confirmed by the end to end acknowledgement. */
+
+static void hop_expect(arisr_air_t *a, const arisr_frame_t *f, const uint8_t *next)
+{
+    a->confirm = f->opt != ARISR_OPT_HELLO && (f->ack_req || !same(next, f->dest));
+    memcpy(a->next, next, 6);
+}
+
+static uint32_t hop_rto(arisr_node_t *n, size_t len)
+{
+    return airtime_ms(n, len) + airtime_ms(n, ACK_BYTES) + 60 + rnd(n, airtime_ms(n, len));
+}
+
+static void hop_done(arisr_node_t *n, int i)
+{
+    arisr_peer_t *p = peer_find(n, n->air[i].net, n->air[i].next);
+    if (p) p->hop_fail = 0;
+    if (i == n->on_air) n->air[i].confirm = false;      /* freed when the radio finishes */
+    else n->air[i].used = false;
+}
+
+static void hop_confirm(arisr_node_t *n, uint8_t net, const arisr_frame_t *f)
+{
+    uint32_t h = frame_hash(f);
+    for (int i = 0; i < ARISR_AIRQ; i++) {
+        arisr_air_t *a = &n->air[i];
+        arisr_frame_t g;
+        if (!a->used || !a->confirm || !a->sent || a->net != net) continue;
+        if (a->seen == h) {
+            if (f->relayed && same(f->relay, a->next)) hop_done(n, i);
+        } else if (f->opt == ARISR_OPT_ACK && arisr_frame_peek(&n->nets[net], a->buf, a->len, &g) == kARISR_OK &&
+                   g.opt != ARISR_OPT_ACK && g.id == f->id && g.seq == f->seq && same(g.origin, f->dest) && same(g.dest, f->origin))
+            hop_done(n, i);
+    }
+}
+
+/* The origin starts another attempt or gives up: its previous copy is of no use */
+static void hop_forget(arisr_node_t *n)
+{
+    for (int i = 0; i < ARISR_AIRQ; i++)
+        if (n->air[i].used && n->air[i].confirm && n->air[i].sent && i != n->on_air && same(n->air[i].buf + 12, n->cfg.mac))
+            n->air[i].used = false;
 }
 
 /* Encodes a chunk of our own and queues it. */
@@ -220,7 +284,9 @@ static ARISR_ERR air_own(arisr_node_t *n, uint8_t net, arisr_frame_t *f, uint32_
     a->net = net;
     a->at = at;
     a->tx_slot = slot;
-    remember(n, frame_hash(f));                         /* do not forward our own echo */
+    a->seen = frame_hash(f);
+    if (r) hop_expect(a, f, r->next);
+    remember(n, a->seen);                               /* do not forward our own echo */
     return kARISR_OK;
 }
 
@@ -251,11 +317,18 @@ static int32_t get32(const uint8_t *p)
     return (int32_t)((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]);
 }
 
+static bool told(const uint8_t *b, uint8_t count, const uint8_t *mac)
+{
+    for (int i = 0; i < count; i++) if (same(b + HELLO_FIXED + i * HELLO_ROUTE, mac)) return true;
+    return false;
+}
+
 static void send_hello(arisr_node_t *n, uint8_t net, uint8_t type, uint32_t now)
 {
     uint8_t b[HELLO_FIXED + 21 * HELLO_ROUTE];
     size_t len = HELLO_FIXED;
-    uint8_t count = 0, start = n->ops->random(n->ctx) % ARISR_MAX_PEERS;
+    uint8_t count = 0;
+    int total = 0, last = -1;
     arisr_frame_t f = { .opt = ARISR_OPT_HELLO, .ttl = 1 };
 
     n->seqno = (uint8_t)(n->seqno + 2);                 /* even: announced by the destination itself */
@@ -265,17 +338,29 @@ static void send_hello(arisr_node_t *n, uint8_t net, uint8_t type, uint32_t now)
     b[3] = n->seqno;
     put32(b + 4, n->cfg.lat_e7);
     put32(b + 8, n->cfg.lon_e7);
-    for (int k = 0; b[2] && k < ARISR_MAX_PEERS && count < 21; k++) {
-        const arisr_peer_t *p = &n->peers[(start + k) % ARISR_MAX_PEERS];
+    /* What changed goes first, then the others in turns */
+    for (int k = 0; b[2] && k < 2 * ARISR_MAX_PEERS; k++) {
+        int i = (n->hello_from + k) % ARISR_MAX_PEERS;
+        arisr_peer_t *p = &n->peers[i];
+        bool first = k < ARISR_MAX_PEERS;
         if (!p->used || p->net != net || !p->route_until) continue;
         bool ok = route_ok(p, now);
         if (!ok && !(p->seqno & 1)) continue;           /* silent expiry: nothing to tell */
+        total += first;
+        if (count >= 21 || p->news != first) continue;
+        if (!first && told(b, count, p->mac)) continue;
+        p->news = false;
         memcpy(b + len, p->mac, 6);
         b[len + 6] = ok ? p->metric : ARISR_METRIC_INF;
         b[len + 7] = p->seqno;
         len += HELLO_ROUTE;
         count++;
+        if (!first) last = i;
     }
+    if (last >= 0) n->hello_from = (uint8_t)((last + 1) % ARISR_MAX_PEERS);
+    n->hello_rounds = (uint8_t)(1 + total / 21);
+    if (n->cfg.duty_permille && n->cfg.duty_permille < 1000)
+        n->hello_gap = airtime_ms(n, 42 + len + 16) * 2 * n->cfg.n_nets * 1000 / n->cfg.duty_permille;
     b[12] = count;
     memcpy(f.dest, ARISR_BROADCAST, 6);
     f.payload = b;
@@ -295,6 +380,7 @@ static bool route_update(arisr_node_t *n, uint8_t net, const uint8_t *dst, const
         if (!had || !same(p->next, next) || newer < 0) return false;
         p->metric = ARISR_METRIC_INF;
         p->seqno = seqno;
+        p->news = true;
         event(n, ARISR_EVT_ROUTE, kARISR_OK, net, -1, dst, NULL);
         return true;
     }
@@ -303,7 +389,7 @@ static bool route_update(arisr_node_t *n, uint8_t net, const uint8_t *dst, const
         if (newer < 0) return false;
         /* hysteresis: a fresher but clearly worse path does not displace a live one */
         if (!same_hop && metric >= p->metric && (newer == 0 || metric > p->metric + 2) && newer <= 4) return false;
-    } else if (p && p->route_until && newer < 0 && !LATER(now, p->route_until + 3 * HELLO_MS(n))) {
+    } else if (p && p->route_until && newer < 0 && !LATER(now, p->route_until + 3 * hello_period(n))) {
         return false;
     }
     if (!p) {
@@ -316,8 +402,9 @@ static bool route_update(arisr_node_t *n, uint8_t net, const uint8_t *dst, const
     memcpy(p->next, next, 6);
     p->metric = metric;
     p->seqno = seqno;
-    p->route_until = now + 3 * HELLO_MS(n) + HELLO_MS(n) / 2;
+    p->route_until = now + route_life(n);
     if (!p->route_until) p->route_until = 1;
+    p->news |= changed && n->hello_gap;                 /* order only matters when beacons are scarce */
     if (changed) event(n, ARISR_EVT_ROUTE, kARISR_OK, net, -1, dst, NULL);
     return !had;
 }
@@ -335,10 +422,16 @@ static void on_hello(arisr_node_t *n, uint8_t net, const arisr_frame_t *f, int16
     p->authenticated = f->sec != ARISR_SEC_NONE;
     p->role = b[1];
     p->rssi = rssi;
-    p->snr = snr;
+    uint32_t gap = now - p->hello, period = hello_period(n);
+    if (is_new || !p->hello) p->snr = snr;
+    else {
+        int d = snr - p->snr;
+        p->snr = (int8_t)(p->snr + (d + (d > 0 ? 3 : -3)) / 4 - (gap > period + period / 2 ? 3 : 0));
+    }
+    p->hello = now;
     p->lat_e7 = get32(b + 4);
     p->lon_e7 = get32(b + 8);
-    uint8_t cost = link_cost(n, snr);
+    uint8_t cost = link_cost(n, (int8_t)(p->snr - (is_new ? 2 : 0)));   /* one beacon proves little */
     bool news = route_update(n, net, f->origin, f->origin, cost, b[3], now);
     for (int i = 0; i < b[12]; i++) {
         const uint8_t *r = b + HELLO_FIXED + i * HELLO_ROUTE;
@@ -424,7 +517,8 @@ static uint32_t rto(const arisr_node_t *n, const arisr_tx_t *t, size_t frame_len
 
     if (p && p->srtt && !t->courier && !t->urgent) {
         wait = p->srtt + 4 * p->rttvar;
-        if (wait < p->srtt + 50) wait = p->srtt + 50;
+        uint32_t spare = airtime_ms(n, frame_len) * 2 + 100;            /* one repetition inside the path */
+        if (wait < p->srtt + spare) wait = p->srtt + spare;
         if (wait < base) wait = base;
     } else {
         uint32_t hops = route_ok(p, now) ? 1u + p->metric / 2u : 3;     /* unknown path: assume flooding */
@@ -445,6 +539,7 @@ static void tx_next_chunk(arisr_node_t *n, arisr_tx_t *t, uint32_t now)
 {
     t->attempt = 0;
     t->acked_mask = 0;
+    hop_forget(n);
     if (++t->seq >= chunk_count(t)) {
         tx_finish(n, t, kARISR_OK, now);
         return;
@@ -461,6 +556,7 @@ static void tx_run(arisr_node_t *n, int slot, uint32_t now)
 {
     arisr_tx_t *t = &n->tx[slot];
     if (t->state == TX_WAIT_ACK && DUE(t->deadline, now)) {
+        hop_forget(n);
         if (++t->attempt >= ARISR_MAX_ATTEMPTS) {
             tx_finish(n, t, kARISR_ERR_GENERIC, now);
             return;
@@ -656,6 +752,7 @@ static void forward(arisr_node_t *n, uint8_t net, const arisr_frame_t *f, const 
     a->net = net;
     a->flood = !next || repeater;
     a->seen = h;
+    if (next && !repeater) hop_expect(a, f, next);
     a->at = now + 2 + (a->flood ? rnd(n, airtime_ms(n, len) * 3) : rnd(n, 10));
     n->stats.forwarded++;
     event(n, ARISR_EVT_FORWARD, kARISR_OK, net, -1, next, f);
@@ -683,6 +780,7 @@ static void rx_one(arisr_node_t *n, uint8_t net, uint8_t *buf, size_t len, int16
         drop(n, e, net, NULL);
         return;
     }
+    hop_confirm(n, net, &f);
     if (same(f.origin, n->cfg.mac)) return;             /* echo of our own chunk */
     n->stats.rx++;
     event(n, ARISR_EVT_RX, kARISR_OK, net, -1, f.origin, &f);
@@ -783,6 +881,14 @@ static void air_run(arisr_node_t *n, uint32_t now)
     if (best < 0) return;
 
     arisr_air_t *a = &n->air[best];
+    if (a->sent >= HOP_SENDS) {                         /* nobody took it over */
+        uint8_t next[6], net = a->net;
+        arisr_peer_t *p = peer_find(n, net, a->next);
+        memcpy(next, a->next, 6);
+        a->used = false;
+        if (p && ++p->hop_fail >= 2) { p->hop_fail = 0; link_broken(n, net, next, now); }
+        return;
+    }
     uint32_t us = arisr_airtime_us(n->cfg.sf, n->cfg.bw_hz, n->cfg.cr, a->len);
     if (duty_limited(n)) {
         duty_refill(n, now);
@@ -814,10 +920,13 @@ void arisr_node_tx_done(arisr_node_t *n, uint32_t now)
     if (n->on_air < 0) return;
     arisr_air_t *a = &n->air[n->on_air];
     n->on_air = -1;
-    a->used = false;
+    a->used = a->confirm;
+    a->sent++;
+    a->at = now + hop_rto(n, a->len);
     n->hold_until = now + 3 + rnd(n, 12);               /* let the others talk */
     if (a->tx_slot < 0) return;
     arisr_tx_t *t = &n->tx[a->tx_slot];
+    a->tx_slot = -1;
     if (!t->used || t->state != TX_QUEUED) return;
     if (t->ack_req) {
         t->state = TX_WAIT_ACK;
@@ -837,7 +946,7 @@ uint32_t arisr_node_poll(arisr_node_t *n, uint32_t now)
             if (DUE(n->hello_at[i], now)) {
                 send_hello(n, i, n->hello_urgent ? HELLO_REQUEST : HELLO_BEACON, now);
                 n->hello_last[i] = now;
-                n->hello_at[i] = now + HELLO_MS(n) - HELLO_MS(n) / 10 + rnd(n, HELLO_MS(n) / 5);
+                n->hello_at[i] = now + hello_period(n) - hello_period(n) / 10 + rnd(n, hello_period(n) / 5);
                 if (i + 1 == n->cfg.n_nets) n->hello_urgent = false;
             }
     for (int i = 0; i < ARISR_TX_SLOTS; i++) if (n->tx[i].used) tx_run(n, i, now);
