@@ -132,10 +132,14 @@ typedef struct {
     uint32_t srtt, rttvar;     /* 0 = no sample yet */
     uint32_t ctr_top;          /* replay window */
     uint64_t ctr_mask;
+    bool     synced;           /* the window starts at a counter proved to be recent: its messages can be accepted */
+    uint8_t  ask_try;
+    uint32_t ask_ctr, ask_at;  /* question on its way, 0 = none */
 } arisr_peer_t;
 
 typedef struct {
     bool     used, courier, ack_req, urgent, broadcast;
+    bool     no_rtt;           /* the destination had to ask first: its answer says nothing about the path */
     uint8_t  state, net, id, seq, n_dest, attempt, acked;
     uint8_t  dest[ARISR_MAX_DESTS][6];
     uint16_t acked_mask, len;
@@ -180,12 +184,17 @@ typedef struct {
     arisr_rx_t   rx[ARISR_RX_SLOTS];
     arisr_air_t  air[ARISR_AIRQ];
     uint32_t seen[ARISR_SEEN];
+    struct { uint32_t ctr, at; } sent[8];              /* our last messages, for whoever asks */
+    uint8_t  sent_at;
+    struct { bool used; uint8_t net; uint16_t len; uint32_t at; uint8_t buf[ARISR_MTU]; } held;    /* waiting for an answer */
     uint8_t  seen_at;
     uint8_t  next_id, seqno;
     int      next_handle;
     int      on_air;           /* index in air[], -1 = radio idle */
     uint32_t on_air_until;
     uint32_t counter, counter_limit;
+    uint32_t clock;            /* highest counter heard: ours follow it */
+    uint32_t floor;            /* what we may have accepted and forgotten is below */
     uint32_t hello_at[ARISR_MAX_NETS], hello_last[ARISR_MAX_NETS];
     bool     hello_urgent;
     uint8_t  hello_from, hello_rounds;                 /* next route to announce; beacons to announce them all */

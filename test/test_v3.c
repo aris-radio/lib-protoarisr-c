@@ -427,6 +427,144 @@ static void test_replay(void)
     CHECK(sim_node(1)->stats.replay == before + 1);
 }
 
+/* What an attacker records: every chunk of that kind sent by a node since an event */
+static int record(int from, int node, int opt, uint8_t cap[][255], int *len, int max)
+{
+    int c = 0;
+    for (int i = from; i < sim_event_count() && c < max; i++) {
+        sim_event_t *e = sim_event(i);
+        if (e->type != SIM_EVT_TX_START || e->node != node || ((e->raw[9] >> 1) & 7) != opt) continue;
+        len[c] = e->len;
+        memcpy(cap[c++], e->raw, (size_t)e->len);
+    }
+    return c;
+}
+
+static void test_replay_after_restart(void)
+{
+    static uint8_t cap[8][255];
+    int len[8];
+    setup(15, US);
+    for (int i = 0; i < 3; i++) sim_add(i * R_, 0, NODE, 1, 0, 1);
+    sim_step(20000);
+    int from = sim_event_count();
+    for (int i = 0; i < 5; i++) { text(0, 1, "unlock", ARISR_SEND_RELIABLE); sim_step(2000); }
+    int n = record(from, 0, ARISR_OPT_DATA, cap, len, 8);
+    CHECK(n == 5 && messages(1, "unlock", NULL) == 5);
+    for (int round = 0; round < 3; round++) {           /* several restarts, with and without neighbours to help */
+        sim_power(1, 0);
+        if (round == 1) { sim_power(0, 0); sim_power(2, 0); }
+        sim_step(1000);
+        sim_power(1, 1);
+        for (int k = 0; k < 40; k++) { sim_inject(1, cap[k % n], len[k % n]); sim_step(k < 20 ? 20 : 500); }
+        CHECK(messages(1, "unlock", NULL) == 5);
+        if (round == 1) { sim_power(0, 1); sim_power(2, 1); }
+        sim_step(20000);
+        char m[8] = "real0";
+        m[4] = (char)('0' + round);
+        text(0, 1, m, ARISR_SEND_RELIABLE);
+        sim_step(5000);
+        CHECK(messages(1, m, NULL) == 1);
+    }
+}
+
+static void test_replay_forgotten_peer(void)
+{
+    static uint8_t cap[1][255];
+    int len[1];
+    setup(16, US);
+    sim_add(0, 0, NODE, 1, 0, 1);
+    sim_add(R_, 0, NODE, 1, 0, 1);
+    sim_step(5000);
+    int from = sim_event_count();
+    text(0, 1, "unlock", ARISR_SEND_RELIABLE);
+    sim_step(2000);
+    CHECK(record(from, 0, ARISR_OPT_DATA, cap, len, 1) == 1 && messages(1, "unlock", NULL) == 1);
+    /* the table fills up and that node has to leave it */
+    arisr_node_t *n = sim_node(1);
+    sim_power(0, 0);
+    sim_step(60000);
+    for (int i = 0; i < ARISR_MAX_PEERS; i++) {
+        arisr_peer_t *p = &n->peers[i];
+        if (p->used && !memcmp(p->mac, sim_node(0)->cfg.mac, 6)) continue;
+        p->used = p->synced = true;
+        p->mac[0] = 2; p->mac[1] = 99; p->mac[5] = (uint8_t)i;
+        p->heard = (uint32_t)sim_now();
+    }
+    int other = sim_add(R_, R_ / 2, NODE, 1, 0, 1);
+    sim_step(20000);
+    bool gone = true;
+    for (int i = 0; i < ARISR_MAX_PEERS; i++) gone &= !(n->peers[i].used && !memcmp(n->peers[i].mac, sim_node(0)->cfg.mac, 6));
+    CHECK(gone);
+    sim_inject(1, cap[0], len[0]);
+    sim_step(3000);
+    CHECK(messages(1, "unlock", NULL) == 1);
+    text(other, 1, "hi", ARISR_SEND_RELIABLE);
+    sim_step(3000);
+    CHECK(messages(1, "hi", NULL) == 1);
+}
+
+static void test_replay_ack(void)
+{
+    /* A recorded acknowledgement must not confirm a later message with the same number */
+    static uint8_t cap[1][255];
+    int len[1];
+    setup(17, US);
+    sim_add(0, 0, NODE, 1, 0, 1);
+    sim_add(R_, 0, NODE, 1, 0, 1);
+    sim_step(5000);
+    int from = sim_event_count();
+    uint8_t id = sim_node(0)->next_id;
+    text(0, 1, "first", ARISR_SEND_RELIABLE);
+    sim_step(2000);
+    CHECK(record(from, 1, ARISR_OPT_ACK, cap, len, 1) == 1 && count_evt(ARISR_EVT_SENT, 0) == 1);
+    sim_power(1, 0);
+    sim_power(0, 0);
+    sim_step(100);
+    sim_power(0, 1);                                    /* forgets the window of node 1, which is off */
+    sim_step(3000);
+    sim_node(0)->next_id = id;
+    text(0, 1, "second", ARISR_SEND_RELIABLE);
+    for (int i = 0; i < 40; i++) { sim_step(100); sim_inject(0, cap[0], len[0]); }
+    CHECK(count_evt(ARISR_EVT_SENT, 0) == 1);
+}
+
+static void test_freshness_question(void)
+{
+    /* The counters of the origin are behind the floor of the destination: it has to ask */
+    for (int kind = 0; kind < 3; kind++) {
+        static uint8_t cap[8][255];
+        int len[8];
+        setup(18 + (uint32_t)kind, US);
+        for (int i = 0; i < 4; i++) sim_add(i * R_, 0, NODE, 1, 0, 1);
+        sim_step(30000);
+        CHECK(sim_route_next(0, 3) == 1);
+        sim_node(3)->floor = sim_node(0)->counter + 500;
+        int from = sim_event_count();
+        if (kind == 2) sim_send(0, -1, (const uint8_t *)"late", 4, 0);
+        else text(0, 3, "late", ARISR_SEND_RELIABLE);
+        if (kind == 1) {                                /* the answer is lost once */
+            for (int k = 0; k < 400 && !count_evt(ARISR_EVT_RETRY, 0); k++) {
+                sim_node(3)->floor = sim_node(0)->counter + 500;
+                sim_step(10);
+                for (int i = 0; i < ARISR_MAX_PEERS; i++) if (k < 100) sim_node(3)->peers[i].ask_ctr = 0;
+            }
+        }
+        sim_step(15000);
+        CHECK(messages(3, "late", NULL) == 1);
+        if (kind != 2) CHECK(count_evt(ARISR_EVT_SENT, 0) == 1 && count_evt(ARISR_EVT_FAILED, 0) == 0);
+        /* neither the message nor the answer work again */
+        int n = record(from, 0, ARISR_OPT_DATA, cap, len, 4), a = record(from, 0, ARISR_OPT_SYNC, cap + n, len + n, 8 - n);
+        CHECK(n > 0 && a > 0);
+        if (kind == 2) sim_step(10000);                 /* nobody confirms a broadcast: it counts as recent for 20 s */
+        sim_power(3, 0);
+        sim_power(3, 1);
+        sim_node(3)->floor = sim_node(0)->counter + 500;
+        for (int r = 0; r < 10; r++) for (int k = 0; k < n + a; k++) { sim_inject(3, cap[k], len[k]); sim_step(r ? 3000 : 30); }
+        CHECK(messages(3, "late", NULL) == 1);
+    }
+}
+
 static void test_reboot_nonce(void)
 {
     /* a node that reboots must never reuse a counter: GCM would collapse */
@@ -483,14 +621,14 @@ static void test_large_mesh(void)
         if (text(a, b, m, ARISR_SEND_RELIABLE) < 0) continue;
         int ok = 0;
         sent++;
-        for (int k = 0; k < 20; k++) { sim_step(400); if (messages(b, m, NULL)) ok = 1; }
+        for (int k = 0; k < 80; k++) { sim_step(100); if (messages(b, m, NULL)) ok = 1; }     /* longer steps overflow the event ring */
         got += ok;
     }
     uint32_t collisions = 0;
     for (int i = 0; i < 100; i++) collisions += sim_node(i)->stats.retries;
     printf("     100 nodes: %d/%d delivered within 8 s, %u retransmissions\n", got, sent, collisions);
     /* with fewer table entries than nodes, part of the traffic is flooded */
-    CHECK(sent > 30 && got * 100 >= sent * (ARISR_MAX_PEERS >= 100 ? 90 : 60));
+    CHECK(sent > 30 && got * 100 >= sent * 90);
 }
 
 static void test_dense_duty(void)
@@ -511,11 +649,11 @@ static void test_dense_duty(void)
         if (a == b || text(a, b, m, ARISR_SEND_RELIABLE) < 0) continue;
         sent++;
         int ok = 0;
-        for (int k = 0; k < 30; k++) { sim_step(1000); ok |= messages(b, m, NULL) > 0; }     /* faster than this is beyond 1 % */
+        for (int k = 0; k < 150; k++) { sim_step(200); ok |= messages(b, m, NULL) > 0; }     /* faster than this is beyond 1 % */
         got += ok;
     }
     printf("     60 nodes at 1 %%: %d/%d delivered\n", got, sent);
-    CHECK(sent > 15 && got * 100 >= sent * (ARISR_MAX_PEERS >= 60 ? 90 : 50));
+    CHECK(sent > 15 && got * 100 >= sent * (ARISR_MAX_PEERS >= 60 ? 90 : 75));
 }
 
 int main(int argc, char **argv)
@@ -524,7 +662,8 @@ int main(int argc, char **argv)
     RUN(test_crc); RUN(test_cmac); RUN(test_gcm);
     RUN(test_roundtrip); RUN(test_tamper); RUN(test_legacy); RUN(test_fuzz); RUN(test_airtime);
     RUN(test_point_to_point); RUN(test_isolation); RUN(test_mesh_line); RUN(test_repeater); RUN(test_self_healing);
-    RUN(test_fragmentation); RUN(test_multicast_urgent); RUN(test_courier); RUN(test_courier_journey); RUN(test_replay); RUN(test_reboot_nonce);
+    RUN(test_fragmentation); RUN(test_multicast_urgent); RUN(test_courier); RUN(test_courier_journey); RUN(test_replay); RUN(test_replay_after_restart); RUN(test_replay_forgotten_peer);
+    RUN(test_replay_ack); RUN(test_freshness_question); RUN(test_reboot_nonce);
     RUN(test_duty_cycle); RUN(test_large_mesh); RUN(test_dense_duty);
     printf("%d checks, %d failures\n", checks, fails);
     return fails != 0;

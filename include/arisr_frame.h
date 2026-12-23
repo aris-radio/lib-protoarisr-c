@@ -32,7 +32,7 @@ extern "C" {
 #define ARISR_VER_3    3
 #define ARISR_SEQ_MAX  63
 
-enum { ARISR_OPT_DATA = 0, ARISR_OPT_ACK = 1, ARISR_OPT_HELLO = 2, ARISR_OPT_COURIER = 3 };
+enum { ARISR_OPT_DATA = 0, ARISR_OPT_ACK = 1, ARISR_OPT_HELLO = 2, ARISR_OPT_COURIER = 3, ARISR_OPT_SYNC = 4 };
 
 typedef struct {
     uint8_t  ver, opt, seq, id;
