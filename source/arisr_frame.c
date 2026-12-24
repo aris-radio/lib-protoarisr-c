@@ -180,6 +180,7 @@ static ARISR_ERR parse_header(const arisr_net_t *net, const uint8_t *b, size_t l
     if (f->n_extra > ARISR_MAX_EXTRA) return kARISR_ERR_NO_RESOURCES;
 
     memcpy(f->origin, b + 12, 6);
+    if (f->ver == ARISR_VER_3 && (f->origin[0] & 1)) return kARISR_ERR_NULL_ORIGIN;      /* a group cannot speak */
     memcpy(f->dest, b + 18, 6);
     for (int i = 0; i < f->n_extra; i++) memcpy(f->extra[i], b + 24 + 6 * i, 6);
     if (f->relayed) memcpy(f->relay, b + l->relay, 6);

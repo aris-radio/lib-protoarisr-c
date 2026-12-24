@@ -14,6 +14,7 @@ static snode_t nodes[SIM_MAX_NODES];
 static stx_t   txs[TXS];
 static int     tx_at, n_nodes, S_sf, S_region, S_hello, events_n;
 static uint32_t now_ms, rng;
+static int     deaf_from = -1, deaf_to = -1;
 static float   S_n;                       /* path loss exponent */
 static sim_event_t events[SIM_EVENTS];
 
@@ -148,6 +149,7 @@ void sim_reset(uint32_t seed, int sf, int region, int path_loss_x100, int hello_
     S_sf = sf; S_region = region; S_n = (float)path_loss_x100 / 100.f; S_hello = hello_ms;
     n_nodes = events_n = tx_at = 0;
     now_ms = 1000;
+    deaf_from = deaf_to = -1;
 }
 
 int sim_add(int x, int y, int role, int net_a, int net_b, int relay)
@@ -166,6 +168,7 @@ int sim_add(int x, int y, int role, int net_a, int net_b, int relay)
     return n_nodes++;
 }
 
+void sim_deafen(int from, int to) { deaf_from = from; deaf_to = to; }
 void sim_move(int i, int x, int y) { nodes[i].x = x; nodes[i].y = y; }
 
 void sim_power(int i, int on)
@@ -222,7 +225,7 @@ static void tx_end(stx_t *t)
         if (r == t->node || !nodes[r].on) continue;
         float p = mean_dbm(t->node, r) + ((float)(rnd32() % 1000) + (float)(rnd32() % 1000) - 1000) / 250.f;
         float snr = p - noise_dbm();
-        if (4 * snr < floor_q4()) continue;
+        if (4 * snr < floor_q4() || (t->node == deaf_from && r == deaf_to)) continue;
         bool lost = false;
         for (int i = 0; i < TXS && !lost; i++) {
             const stx_t *o = &txs[i];

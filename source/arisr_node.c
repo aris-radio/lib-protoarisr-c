@@ -11,7 +11,7 @@ const uint8_t ARISR_BROADCAST[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 enum { TX_READY, TX_QUEUED, TX_WAIT_ACK };
 enum { HELLO_REQUEST = 0, HELLO_BEACON = 1 };
 
-#define COUNTER_BLOCK   1024u       /* one write to flash each: years of life even in a network that never rests */
+#define COUNTER_BLOCK   ARISR_COUNTER_BLOCK
 #define COUNTER_SANE    0xF0000000u /* nobody drags the network to the end of its counters */
 #define COURIER_HDR     17          /* src_net 4, src_mac 6, dst_net 4, reserved 1, tag 2 */
 #define HELLO_FIXED     13
@@ -228,10 +228,13 @@ static void route_broken(arisr_node_t *n, arisr_peer_t *p)
     event(n, ARISR_EVT_ROUTE, kARISR_OK, p->net, -1, p->mac, NULL);
 }
 
-/* Every route through a neighbour that stopped answering becomes invalid */
+/* Every route through a neighbour that stopped answering becomes invalid. If we still hear it, the link may work in one direction only:
+ * each time it costs more, until something gets through, so that another way is preferred if there is one. */
 static void link_broken(arisr_node_t *n, uint8_t net, const uint8_t *next, uint32_t now)
 {
     bool changed = false;
+    arisr_peer_t *q = peer_find(n, net, next);
+    if (q) q->distrust = q->distrust ? 32 : 16;
     for (int i = 0; i < ARISR_MAX_PEERS; i++) {
         arisr_peer_t *p = &n->peers[i];
         if (!route_ok(p, now) || !p->used || p->net != net || !same(p->next, next)) continue;
@@ -306,7 +309,7 @@ static uint32_t hop_rto(arisr_node_t *n, uint8_t net, size_t len)
 static void hop_done(arisr_node_t *n, int i)
 {
     arisr_peer_t *p = peer_find(n, n->air[i].net, n->air[i].next);
-    if (p) p->hop_fail = 0;
+    if (p) p->hop_fail = p->distrust = 0;
     if (i == n->on_air) n->air[i].confirm = false;      /* freed when the radio finishes */
     else n->air[i].used = false;
 }
@@ -506,6 +509,7 @@ static bool route_update(arisr_node_t *n, uint8_t net, const uint8_t *dst, const
     if (newer > 0 || itself) {                          /* the same news from somebody else does not prove that it is alive */
         p->route_until = now + route_life(n, net);
         if (!p->route_until) p->route_until = 1;
+        p->lapsed = false;
     }
     if (newer > 0) p->seqno = seqno;                    /* after a restart it learns from us where its numbers were */
     p->news |= changed && n->hello_gap[net];            /* order only matters when beacons are scarce */
@@ -522,6 +526,7 @@ static void on_hello(arisr_node_t *n, uint8_t net, const arisr_frame_t *f, int16
     }
     arisr_peer_t *p = peer_get(n, net, f->origin, now);
     bool is_new = !p->neighbour || now - p->hello > hello_period(n, net) * 5 / 2;            /* or it is back */
+    if (now - p->hello > hello_period(n, net) * 5 / 2) p->distrust = 0;                      /* it was away: another chance */
     p->neighbour = true;
     p->authenticated = f->sec != ARISR_SEC_NONE;
     p->role = b[1];
@@ -535,7 +540,8 @@ static void on_hello(arisr_node_t *n, uint8_t net, const arisr_frame_t *f, int16
     p->hello = now;
     p->lat_e7 = get32(b + 4);
     p->lon_e7 = get32(b + 8);
-    uint8_t cost = link_cost(n, net, (int8_t)(p->snr - (is_new ? 2 : 0)));   /* one beacon proves little */
+    uint8_t cost = (uint8_t)(link_cost(n, net, (int8_t)(p->snr - (is_new ? 2 : 0))) + p->distrust);   /* one beacon proves little */
+    if (p->distrust) p->distrust--;
     bool news = route_update(n, net, f->origin, f->origin, cost, b[3], now);
     for (int i = 0; i < b[12]; i++) {
         const uint8_t *r = b + HELLO_FIXED + i * HELLO_ROUTE;
@@ -806,8 +812,9 @@ static void deliver(arisr_node_t *n, uint8_t net, const arisr_frame_t *f, const 
         if (!same(dst, n->cfg.mac)) return;
         uint32_t h = 2166136261u;                       /* several couriers may bring the same message */
         for (int i = 0; i < COURIER_HDR; i++) h = (h ^ data[i]) * 16777619u;
-        if (seen_before(n, h)) return;
-        remember(n, h);
+        for (size_t i = 0; i < sizeof n->brought / 4; i++) if (n->brought[i] == h) return;
+        n->brought[n->brought_at] = h;
+        n->brought_at = (uint8_t)((n->brought_at + 1) % (sizeof n->brought / 4));
         memcpy(m.origin_net, data, 4);
         memcpy(m.origin, data + 4, 6);
         memcpy(m.dest, dst, 6);
@@ -836,6 +843,13 @@ static uint32_t rx_life(const arisr_node_t *n, uint8_t net)
     return RX_SLOT_MS + 3 * (uint32_t)((uint64_t)airtime_us(&n->cfg, net, ARISR_MTU) * 3600000u / (HOUR_US(duty_of(n, net)) - duty_cap(n, band_of(n, net))));
 }
 
+/* A message half received gives up its place to another one when its sender has most likely given up. If it had not, it is told that it failed */
+static uint32_t rx_patience(const arisr_node_t *n, uint8_t net)
+{
+    uint32_t t = 20000 + 60 * airtime_ms(n, net, ARISR_MTU);
+    return duty_limited(n, net) || t > RX_SLOT_MS ? RX_SLOT_MS : t;
+}
+
 /* The origin sends a fragment when somebody has the one before, and takes the answer to the last one for the whole message. So that
  * answer is only for who has them all. Several destinations without urgency: only the first one decides. */
 static bool answers_for_all(const arisr_node_t *n, const arisr_frame_t *f)
@@ -855,7 +869,7 @@ static bool reassemble(arisr_node_t *n, uint8_t net, const arisr_frame_t *f, uin
         arisr_rx_t *s = &n->rx[i];
         if (!s->used) { spare = s; continue; }
         if (s->net == net && s->id == f->id && s->opt == f->opt && same(s->origin, f->origin)) r = s;
-        else if (now - s->touched > RX_SLOT_MS && (!idle || now - s->touched > now - idle->touched)) idle = s;
+        else if (now - s->touched > rx_patience(n, s->net) && (!idle || now - s->touched > now - idle->touched)) idle = s;
     }
     if (r && now - r->touched > rx_life(n, net)) { r->used = false; spare = r; r = NULL; }
     if (f->seq && answers_for_all(n, f) && (!r || (~r->have & ((1ull << f->seq) - 1)))) return false;
@@ -1300,6 +1314,9 @@ uint32_t arisr_node_poll(arisr_node_t *n, uint32_t now)
     for (int i = 0; i < ARISR_MAX_PEERS; i++) if (n->peers[i].used && n->peers[i].route_until) {
         keep_past(&n->peers[i].route_until, now);
         if (!n->peers[i].route_until) n->peers[i].route_until = 1;
+        if (n->peers[i].lapsed || n->peers[i].metric >= ARISR_METRIC_INF || LATER(n->peers[i].route_until, now)) continue;
+        n->peers[i].lapsed = true;                      /* nobody has heard of it for too long */
+        event(n, ARISR_EVT_ROUTE, kARISR_OK, n->peers[i].net, -1, n->peers[i].mac, NULL);
     }
     for (int i = 0; i < ARISR_RX_SLOTS; i++) if (n->rx[i].used && now - n->rx[i].touched > rx_life(n, n->rx[i].net)) n->rx[i].used = false;
     if (n->alt_for && n->alt_old && DUE(n->alt_until, now)) { memset(&n->alt, 0, sizeof n->alt); n->alt_for = 0; }
@@ -1345,7 +1362,8 @@ ARISR_ERR arisr_node_init(arisr_node_t *n, const arisr_node_cfg_t *cfg, const ar
     n->counter = n->counter_limit = n->floor = counter ? counter : 1;
     for (uint8_t i = 0; i < 2; i++) {
         n->duty_at[i] = n->hold_until[i] = now;
-        n->duty_us[i] = duty_cap(n, i);
+        uint32_t cap = duty_cap(n, i), one = airtime_us(cfg, i, ARISR_MTU);
+        n->duty_us[i] = one < cap ? one : cap;          /* not the whole burst: who restarts often would use it each time */
     }
     n->next_id = (uint8_t)(ops->random(ctx) & 127);
     n->hello_urgent = true;

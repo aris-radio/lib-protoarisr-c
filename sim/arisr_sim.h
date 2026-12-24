@@ -33,6 +33,7 @@ enum { SIM_EVT_TX_START = 100, SIM_EVT_TX_END, SIM_EVT_COLLISION, SIM_EVT_MESSAG
 void     sim_reset(uint32_t seed, int sf /* 0 = FSK */, int region, int path_loss_x100, int hello_ms);
 int      sim_add(int x_m, int y_m, int role, int net_a, int net_b, int relay);
 void     sim_move(int node, int x_m, int y_m);
+void     sim_deafen(int from, int to);             /* `to` does not hear `from` any more, in that direction only. -1, -1 = undo */
 void     sim_power(int node, int on);              /* switching on reboots the node */
 int      sim_send(int from, int to, const uint8_t *data, int len, int flags);   /* to = -1: broadcast */
 int      sim_send_multi(int from, const int32_t *to, int n, const uint8_t *data, int len, int flags);
