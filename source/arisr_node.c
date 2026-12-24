@@ -16,7 +16,9 @@ enum { HELLO_REQUEST = 0, HELLO_BEACON = 1 };
 #define COURIER_HDR     17          /* src_net 4, src_mac 6, dst_net 4, reserved 1, tag 2 */
 #define HELLO_FIXED     13
 #define HELLO_ROUTE     8
-#define RX_SLOT_MS      120000u
+#define RX_SLOT_MS      120000u     /* a message with no news for longer gives its place to another */
+#define OLD_MS          0x40000000u /* 12 days: older times are kept at this age, so that LATER() does not take them for future ones */
+#define HOUR_US(duty)   (3600000u * (duty))         /* what an hour allows */
 #define SENT_KEPT       ((int)(sizeof ((arisr_node_t *)0)->sent / sizeof ((arisr_node_t *)0)->sent[0]))
 #define LATER(a, b)     ((int32_t)((a) - (b)) > 0)
 #define DUE(t, now)     (!LATER(t, now))
@@ -109,6 +111,9 @@ static bool route_ok(const arisr_peer_t *p, uint32_t now)
     return p && p->metric < ARISR_METRIC_INF && LATER(p->route_until, now);
 }
 
+/* Moves a time that passed long ago, before the clock goes round it */
+static void keep_past(uint32_t *t, uint32_t now) { if ((int32_t)(now - *t) > (int32_t)OLD_MS) *t = now - OLD_MS; }
+
 static arisr_peer_t *peer_get(arisr_node_t *n, uint8_t net, const uint8_t *mac, uint32_t now)
 {
     arisr_peer_t *p = peer_find(n, net, mac), *old = NULL;
@@ -172,6 +177,20 @@ static void ctr_mark(arisr_peer_t *p, uint32_t ctr)
 
 static int  band_of(const arisr_node_t *n, uint8_t net) { return link_of(n, net) && n->cfg.link_b->own_band; }
 static bool duty_limited(const arisr_node_t *n, uint8_t net) { return duty_of(n, net) && duty_of(n, net) < 1000; }
+
+/* What a band may spend at once: a tenth of what an hour allows, or the longest chunk if that is more */
+static uint32_t duty_cap(const arisr_node_t *n, int band)
+{
+    uint32_t cap = 0;
+    for (uint8_t i = 0; i < n->cfg.n_nets; i++) {
+        if (band_of(n, i) != band || !duty_limited(n, i)) continue;
+        uint32_t tenth = HOUR_US(duty_of(n, i)) / 10, longest = airtime_us(&n->cfg, i, ARISR_MTU);
+        if (tenth > cap) cap = tenth;
+        if (longest > cap) cap = longest;
+        if (cap > HOUR_US(duty_of(n, i)) / 2) cap = HOUR_US(duty_of(n, i)) / 2;
+    }
+    return cap;
+}
 
 /* Beacons may take half of the duty cycle: the rest belongs to the messages. In a dense network a beacon
  * is long, so that they are spaced out and routes have to live longer. */
@@ -651,6 +670,7 @@ static void tx_run(arisr_node_t *n, int slot, uint32_t now)
             if (now - t->since > ARISR_CUSTODY_MS) { tx_finish(n, t, kARISR_ERR_GENERIC, now); return; }
             if (t->attempt > 7 || n->counter - t->counter > 48) {       /* field full or counter old: take a new one */
                 if (!take_counter(n, &t->counter)) { tx_finish(n, t, kARISR_ERR_NO_RESOURCES, now); return; }
+                if (t->tries > 7) t->seq = 0;           /* who had the first fragments is gone: another courier needs them all */
                 t->attempt = 1;
             }
         } else if (t->attempt >= ARISR_MAX_ATTEMPTS) {
@@ -769,20 +789,37 @@ static void deliver(arisr_node_t *n, uint8_t net, const arisr_frame_t *f, const 
 /* A courier must be able to queue the message before it accepts custody. */
 static bool courier_has_room(arisr_node_t *n, uint8_t from) { return tx_free(n, !from) != NULL; }
 
+/* How long the next fragment may take: its sender may be waiting for its duty cycle, up to three times for each jump */
+static uint32_t rx_life(const arisr_node_t *n, uint8_t net)
+{
+    if (!duty_limited(n, net)) return RX_SLOT_MS;
+    return RX_SLOT_MS + 3 * (uint32_t)((uint64_t)airtime_us(&n->cfg, net, ARISR_MTU) * 3600000u / (HOUR_US(duty_of(n, net)) - duty_cap(n, band_of(n, net))));
+}
+
+/* The origin sends a fragment when somebody has the one before, and takes the answer to the last one for the whole message. So that
+ * answer is only for who has them all. Several destinations without urgency: only the first one decides. */
+static bool answers_for_all(const arisr_node_t *n, const arisr_frame_t *f)
+{
+    return f->ack_req && (f->urgent || !f->n_extra || same(f->dest, n->cfg.mac));
+}
+
 /* Returns false if the chunk could not be kept: it must not be acknowledged. */
 static bool reassemble(arisr_node_t *n, uint8_t net, const arisr_frame_t *f, uint32_t now)
 {
-    arisr_rx_t *r = NULL, *spare = NULL;
+    arisr_rx_t *r = NULL, *spare = NULL, *idle = NULL;
     if (f->seq == 0 && !f->more) {
         deliver(n, net, f, f->payload, f->len, now);
         return true;
     }
     for (int i = 0; i < ARISR_RX_SLOTS; i++) {
         arisr_rx_t *s = &n->rx[i];
-        if (s->used && LATER(now, s->touched + RX_SLOT_MS)) s->used = false;
         if (!s->used) { spare = s; continue; }
         if (s->net == net && s->id == f->id && s->opt == f->opt && same(s->origin, f->origin)) r = s;
+        else if (now - s->touched > RX_SLOT_MS && (!idle || now - s->touched > now - idle->touched)) idle = s;
     }
+    if (r && now - r->touched > rx_life(n, net)) { r->used = false; spare = r; r = NULL; }
+    if (f->seq && answers_for_all(n, f) && (!r || (~r->have & ((1ull << f->seq) - 1)))) return false;
+    if (!spare) spare = idle;
     if (!r) {
         if (!spare || !f->more) return false;           /* the chunk size is learnt from a non final chunk */
         r = spare;
@@ -1109,12 +1146,12 @@ void arisr_node_rx(arisr_node_t *n, uint8_t *buf, size_t len, int16_t rssi, int8
 /* ---- transmitter ----------------------------------------------------------- */
 
 /* Token bucket sized so that no window of one hour exceeds the duty cycle:
- * a burst of 10 % of the hourly allowance plus a refill at 90 % of the rate. */
+ * a burst, see duty_cap(), plus a refill during the hour with the rest. */
 static void duty_refill(arisr_node_t *n, uint8_t net, uint32_t now)
 {
     int k = band_of(n, net);
-    uint32_t duty = duty_of(n, net), dt = now - n->duty_at[k], cap = 360000u * duty;        /* us */
-    uint64_t add = (uint64_t)dt * duty * 9 / 10;                                            /* us per ms */
+    uint32_t dt = now - n->duty_at[k], cap = duty_cap(n, k);                                /* us */
+    uint64_t add = (uint64_t)dt * (HOUR_US(duty_of(n, net)) - cap) / 3600000u;
     n->duty_at[k] = now;
     n->duty_us[k] = add > cap - n->duty_us[k] ? cap : n->duty_us[k] + (uint32_t)add;
 }
@@ -1144,7 +1181,7 @@ static void air_run(arisr_node_t *n, uint32_t now)
     if (duty_limited(n, a->net)) {
         duty_refill(n, a->net, now);
         if (n->duty_us[band] < us) {
-            *hold = now + (uint32_t)((uint64_t)(us - n->duty_us[band]) * 10 / 9 / duty_of(n, a->net)) + 1;
+            *hold = now + (uint32_t)((uint64_t)(us - n->duty_us[band]) * 3600000u / (HOUR_US(duty_of(n, a->net)) - duty_cap(n, band))) + 1;
             return;
         }
     }
@@ -1192,6 +1229,12 @@ void arisr_node_tx_done(arisr_node_t *n, uint32_t now)
 
 uint32_t arisr_node_poll(arisr_node_t *n, uint32_t now)
 {
+    for (int i = 0; i < 2; i++) keep_past(&n->hold_until[i], now);
+    for (int i = 0; i < ARISR_MAX_PEERS; i++) if (n->peers[i].used && n->peers[i].route_until) {
+        keep_past(&n->peers[i].route_until, now);
+        if (!n->peers[i].route_until) n->peers[i].route_until = 1;
+    }
+    for (int i = 0; i < ARISR_RX_SLOTS; i++) if (n->rx[i].used && now - n->rx[i].touched > rx_life(n, n->rx[i].net)) n->rx[i].used = false;
     if (n->alt_for && n->alt_old && DUE(n->alt_until, now)) { memset(&n->alt, 0, sizeof n->alt); n->alt_for = 0; }
     if (n->cfg.role != ARISR_ROLE_REPEATER)
         for (uint8_t i = 0; i < n->cfg.n_nets; i++)
@@ -1235,7 +1278,7 @@ ARISR_ERR arisr_node_init(arisr_node_t *n, const arisr_node_cfg_t *cfg, const ar
     n->counter = n->counter_limit = n->floor = counter ? counter : 1;
     for (uint8_t i = 0; i < 2; i++) {
         n->duty_at[i] = n->hold_until[i] = now;
-        n->duty_us[i] = duty_limited(n, i) ? 360000u * duty_of(n, i) : 0;
+        n->duty_us[i] = duty_cap(n, i);
     }
     n->next_id = (uint8_t)(ops->random(ctx) & 127);
     n->hello_urgent = true;

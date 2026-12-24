@@ -833,6 +833,169 @@ static void test_dense_duty(void)
     CHECK(sent > 15 && got * 100 >= sent * (ARISR_MAX_PEERS >= 60 ? 90 : 75));
 }
 
+/* ---- failures that the review of version 2.4 found --------------------------- */
+
+static void test_slow_radio(void)      /* a chunk that lasts longer than a tenth of the hourly allowance must go out all the same */
+{
+    static uint8_t b[2000];
+    for (int sf = 11; sf <= 12; sf++) {
+        sim_reset(3, sf, ARISR_EU868, 290, 0);
+        sim_add(0, 0, NODE, 1, 0, 0);
+        sim_add(sim_range_m() / 2, 0, NODE, 1, 0, 0);
+        sim_step(60000);
+        CHECK(sim_send(0, 1, b, 190, ARISR_SEND_RELIABLE) >= 0);
+        sim_step(1000);
+        text(0, 1, "short", ARISR_SEND_RELIABLE);
+        int sent = 0, arrived = 0;
+        for (int k = 0, from = sim_event_count(); k < 6 * 360 && (sent < 2 || arrived < 2); k++) {
+            sim_step(10000);
+            for (; from < sim_event_count(); from++) {
+                const sim_event_t *e = sim_event(from);
+                sent += e->type == ARISR_EVT_SENT && e->node == 0;
+                arrived += e->type == SIM_EVT_MESSAGE && e->node == 1;
+            }
+        }
+        CHECK(sent == 2 && arrived == 2);
+
+        uint32_t minute[60] = {0}, worst = 0, first = sim_node(0)->stats.airtime_ms;      /* no window of an hour goes over 1 % */
+        for (int m = 0; m < 130; m++) {
+            sim_send(0, 1, b, sizeof b, 0);
+            sim_step(60000);
+            uint32_t t = sim_node(0)->stats.airtime_ms;
+            if (m >= 60 && t - minute[m % 60] > worst) worst = t - minute[m % 60];
+            minute[m % 60] = t;
+        }
+        printf("     SF%d: at most %u ms in an hour, %u in all\n", sf, worst, sim_node(0)->stats.airtime_ms - first);
+        CHECK(worst <= 36000 && worst > 15000);
+    }
+    sim_reset(3, 12, ARISR_EU868, 290, 0);                          /* the beacon of a relay with neighbours is long too */
+    sim_add(0, 0, RELAY, 1, 0, 1);
+    for (int i = 0; i < 6; i++) sim_add(100 + i, 0, NODE, 1, 0, 0);
+    sim_step(3600000);
+    uint32_t before = sim_node(0)->stats.tx;
+    sim_step(2 * 3600000);
+    CHECK(sim_node(0)->stats.tx > before + 2);
+}
+
+/* Returns SENT; *arrived says whether node `to` got the whole message */
+static int long_message(int from_node, int to, const uint8_t *b, int len, int steps, int restart_at, int *arrived)
+{
+    int sent = 0;
+    *arrived = 0;
+    for (int k = 0, from = sim_event_count(); k < steps && !(sent && *arrived); k++) {
+        if (restart_at && k == restart_at) { sim_power(to, 0); sim_step(100); sim_power(to, 1); }
+        sim_step(200);
+        for (; from < sim_event_count(); from++) {
+            const sim_event_t *e = sim_event(from);
+            sent |= e->type == ARISR_EVT_SENT && e->node == from_node;
+            *arrived |= e->type == SIM_EVT_MESSAGE && e->node == to && e->len == len && e->id == (int)sim_hash(b, len);
+        }
+    }
+    return sent;
+}
+
+static void test_sent_means_arrived(void)
+{
+    static uint8_t b[2048];
+    int arrived, cut = 0;
+    for (size_t i = 0; i < sizeof b; i++) b[i] = (uint8_t)(i * 7);
+    for (int s = 1; s <= 10; s++) {                                 /* the destination restarts in the middle */
+        setup((uint32_t)s, US);
+        sim_add(0, 0, NODE, 1, 0, 0);
+        sim_add(R_, 0, NODE, 1, 0, 0);
+        sim_step(60000);
+        sim_send(0, 1, b, sizeof b, ARISR_SEND_RELIABLE);
+        int sent = long_message(0, 1, b, sizeof b, 600, 2 + s / 2, &arrived);
+        CHECK(sent == arrived);
+        cut += !sent;
+    }
+    CHECK(cut > 3);                                                 /* the restart did fall inside */
+    for (int sf = 8; sf <= 9; sf++) {                               /* so slow that the duty cycle leaves minutes between two fragments */
+        sim_reset(5, sf, ARISR_EU868, 290, 0);
+        sim_add(0, 0, NODE, 1, 0, 0);
+        sim_add(sim_range_m() / 2, 0, NODE, 1, 0, 0);
+        sim_step(300000);
+        sim_send(0, 1, b, sizeof b, ARISR_SEND_RELIABLE);
+        int sent = long_message(0, 1, b, sizeof b, 5 * 3600 * 2, 0, &arrived);
+        CHECK(sent && arrived);
+    }
+}
+
+static void test_courier_custody(void)     /* a long message, a courier that hears badly and another one next to the origin */
+{
+    static uint8_t b[700];
+    for (int other = 2; other <= 3; other++) {                      /* the other goes to the right network, or to a third one */
+        int sent = 0, lost = 0;
+        for (int s = 1; s <= 15; s++) {
+            int arrived;
+            for (size_t i = 0; i < sizeof b; i++) b[i] = (uint8_t)(i * 7 + (size_t)s);
+            setup(100 + (uint32_t)s, US);
+            int far = sim_range_m() * 95 / 100;
+            sim_add(0, 0, NODE, 1, 0, 1);
+            sim_add(far, 0, COURIER, 1, 2, 1);
+            sim_add(far + R_, 0, NODE, 2, 0, 1);
+            sim_add(-R_ / 2, 0, COURIER, 1, other, 1);
+            sim_step(15000);
+            sim_send_courier(0, 2, 2, b, sizeof b);
+            int ok = long_message(0, 2, b, sizeof b, 700, 0, &arrived);
+            if (!ok || !arrived) {                                  /* the one next to the origin travels to the other side */
+                int before = arrived;
+                sim_move(3, far + R_ / 2, R_ / 2);
+                for (int k = 0; k < 50 && !(ok && (arrived || before)); k++) {
+                    ok |= long_message(0, 2, b, sizeof b, 100, 0, &arrived);
+                    before |= arrived;
+                }
+                arrived = before;
+            }
+            sent += ok;
+            lost += ok && !arrived;
+        }
+        printf("     second courier to network %d: %d of 15 handed over, %d of them lost\n", other, sent, lost);
+        CHECK(sent == 15 && lost == 0);
+    }
+}
+
+static struct { int sent; uint32_t rnd; } quiet;
+static bool quiet_send(void *x, uint8_t net, const uint8_t *b, size_t l) { (void)x; (void)net; (void)b; (void)l; quiet.sent++; return true; }
+static uint32_t quiet_rnd(void *x) { (void)x; return quiet.rnd = quiet.rnd * 1103515245u + 12345u; }
+static bool quiet_keep(void *x, uint32_t l) { (void)x; (void)l; return true; }
+
+static void test_quiet_month(void)     /* times are compared with a sign: what is 24.9 days old looks like the future */
+{
+    static arisr_node_t n;
+    const arisr_ops_t ops = { .radio_send = quiet_send, .random = quiet_rnd, .reserve_counters = quiet_keep, .on_message = two_message };
+    const uint8_t from[6] = { 2, 9, 9, 9, 9, 9 };
+    arisr_node_cfg_t c = { .role = ARISR_ROLE_REPEATER, .n_nets = 1, .sf = 7, .cr = 5, .bw_hz = 125000, .mac = { 2, 1, 1, 1, 1, 1 } };
+    c.nets[0].id[0] = 0xA1; c.nets[0].key[3] = 7;
+    for (int role = 0; role < 2; role++) {                          /* 0 = a repeater, 1 = the routes of a node */
+        uint32_t now = 1000, ctr = 5;
+        uint8_t b[ARISR_MTU];
+        if (role) c.role = ARISR_ROLE_NODE;
+        CHECK(arisr_node_init(&n, &c, &ops, NULL, 0, now) == kARISR_OK);
+        const uint8_t hello[13] = { 1, 0, 0, 2 };
+        for (int days = 0; days < 60; days += 30) {
+            if (!role || !days) {
+                arisr_frame_t f = { .opt = role ? ARISR_OPT_HELLO : ARISR_OPT_DATA, .ttl = role ? 1 : 7, .counter = ctr++, .payload = hello, .len = role ? 13 : 2 };
+                memcpy(f.origin, from, 6);
+                memset(f.dest, 0xFF, 6);
+                size_t l = arisr_frame_encode(&n.nets[0], &f, b, sizeof b);
+                int before = quiet.sent;
+                arisr_node_rx(&n, b, l, -50, 10, now);
+                for (int i = 0; i < 50; i++) { int k = quiet.sent; now += 100; arisr_node_poll(&n, now); if (quiet.sent > k) arisr_node_tx_done(&n, now + 50); }
+                CHECK(role || quiet.sent == before + 1);
+                CHECK(!role || arisr_node_route(&n, 0, from, now));
+            }
+            for (uint32_t k = 0; k < 30 * 86400u; k++) {
+                int q = quiet.sent;
+                now += 1000;
+                arisr_node_poll(&n, now);
+                if (quiet.sent > q) arisr_node_tx_done(&n, now + 80);
+                if (role && k % 3600 == 3599 && arisr_node_route(&n, 0, from, now)) { CHECK(!"a route to nobody"); return; }
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     only = argc > 1 ? argv[1] : NULL;
@@ -842,6 +1005,7 @@ int main(int argc, char **argv)
     RUN(test_fragmentation); RUN(test_multicast_urgent); RUN(test_courier); RUN(test_courier_journey); RUN(test_replay); RUN(test_replay_after_restart); RUN(test_replay_forgotten_peer);
     RUN(test_replay_ack); RUN(test_freshness_question); RUN(test_rekey); RUN(test_admin); RUN(test_other_radio); RUN(test_typed); RUN(test_reboot_nonce);
     RUN(test_duty_cycle); RUN(test_two_links); RUN(test_large_mesh); RUN(test_dense_duty);
+    RUN(test_slow_radio); RUN(test_sent_means_arrived); RUN(test_courier_custody); RUN(test_quiet_month);
     printf("%d checks, %d failures\n", checks, fails);
     return fails != 0;
 }
