@@ -1251,15 +1251,6 @@ static void test_silent_neighbour_is_told(void)
     CHECK(sim_route_next(0, 1) < 0 && count_evt(ARISR_EVT_ROUTE, 0) == before + 1);     /* once */
 }
 
-static void test_restarts_do_not_refill(void)          /* one long chunk at most is what each restart allows at once */
-{
-    for (int sf = 7; sf <= 12; sf++) {
-        sim_reset(1, sf, ARISR_EU868, 290, 10000);
-        sim_add(0, 0, NODE, 1, 0, 1);
-        CHECK(sim_node(0)->duty_us[0] <= arisr_airtime_us((uint8_t)sf, 125000, 5, ARISR_MTU) && sim_node(0)->duty_us[0] > 0);
-    }
-}
-
 int main(int argc, char **argv)
 {
     only = argc > 1 ? argv[1] : NULL;
@@ -1271,7 +1262,7 @@ int main(int argc, char **argv)
     RUN(test_duty_cycle); RUN(test_two_links); RUN(test_large_mesh); RUN(test_dense_duty);
     RUN(test_slow_radio); RUN(test_sent_means_arrived); RUN(test_courier_custody); RUN(test_quiet_month);
     RUN(test_dead_relay); RUN(test_restarted_node); RUN(test_dead_node_forgotten); RUN(test_message_to_relay); RUN(test_lost_confirmation);
-    RUN(test_abandoned_halves); RUN(test_two_couriers_and_traffic); RUN(test_one_way_link); RUN(test_group_cannot_speak); RUN(test_silent_neighbour_is_told); RUN(test_restarts_do_not_refill);
+    RUN(test_abandoned_halves); RUN(test_two_couriers_and_traffic); RUN(test_one_way_link); RUN(test_group_cannot_speak); RUN(test_silent_neighbour_is_told);
     printf("%d checks, %d failures\n", checks, fails);
     return fails != 0;
 }

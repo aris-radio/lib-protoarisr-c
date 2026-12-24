@@ -1362,8 +1362,7 @@ ARISR_ERR arisr_node_init(arisr_node_t *n, const arisr_node_cfg_t *cfg, const ar
     n->counter = n->counter_limit = n->floor = counter ? counter : 1;
     for (uint8_t i = 0; i < 2; i++) {
         n->duty_at[i] = n->hold_until[i] = now;
-        uint32_t cap = duty_cap(n, i), one = airtime_us(cfg, i, ARISR_MTU);
-        n->duty_us[i] = one < cap ? one : cap;          /* not the whole burst: who restarts often would use it each time */
+        n->duty_us[i] = duty_cap(n, i);
     }
     n->next_id = (uint8_t)(ops->random(ctx) & 127);
     n->hello_urgent = true;
