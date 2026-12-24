@@ -43,6 +43,7 @@ extern "C" {
 #ifndef ARISR_AIRQ
 #define ARISR_AIRQ       6
 #endif
+#define ARISR_COUNTER_BLOCK 1024u  /* counters of each ops.reserve_counters: one write to flash each, years of life even in a network that never rests */
 #ifndef ARISR_SEEN
 #define ARISR_SEEN       48
 #endif
@@ -153,6 +154,8 @@ typedef struct {
     uint64_t ctr_mask;
     bool     synced;           /* the window starts at a counter proved to be recent: its messages can be accepted */
     uint8_t  ask_try;
+    bool     lapsed;           /* its route ran out, and it was already told */
+    uint8_t  distrust;         /* added to the cost of the link: we hear it, but it did not take what we gave it */
     uint32_t ask_ctr, ask_at;  /* question on its way, 0 = none */
 } arisr_peer_t;
 
@@ -209,6 +212,8 @@ typedef struct {
     arisr_rx_t   rx[ARISR_RX_SLOTS];
     arisr_air_t  air[ARISR_AIRQ];
     uint32_t seen[ARISR_SEEN];
+    uint32_t brought[16];      /* messages of couriers already delivered: not mixed with the traffic, which would push them out */
+    uint8_t  brought_at;
     struct { uint32_t ctr, at; } sent[8];              /* our last messages, for whoever asks */
     uint8_t  sent_at;
     struct { bool used; uint8_t net; uint16_t len; uint32_t at; uint8_t buf[ARISR_MTU]; } held;    /* waiting for an answer */

@@ -1152,6 +1152,105 @@ static void test_lost_confirmation(void)       /* the previous hop repeats becau
     }
 }
 
+/* ---- the rest of that review ---------------------------------------------------- */
+
+static void test_abandoned_halves(void)        /* two senders die in the middle: a third one must not wait two minutes */
+{
+    static uint8_t big[600];
+    for (uint32_t s = 1; s <= 6; s++) {
+        setup(s, US);
+        for (int i = 0; i < 4; i++) sim_add(i * R_ / 4, 0, NODE, 1, 0, 1);
+        sim_step(30000);
+        for (int who = 1; who <= 2; who++) {
+            sim_send(who, 0, big, sizeof big, ARISR_SEND_RELIABLE);
+            for (int k = 0; k < 500 && sim_node(who)->tx[0].seq == 0; k++) sim_step(10);
+            sim_power(who, 0);
+        }
+        int halves = 0;
+        for (int i = 0; i < ARISR_RX_SLOTS; i++) halves += sim_node(0)->rx[i].used;
+        CHECK(halves == 2);
+        sim_step(50000);
+        CHECK(sim_send(3, 0, big, sizeof big, ARISR_SEND_RELIABLE) >= 0);
+        sim_step(15000);
+        CHECK(count_evt(ARISR_EVT_SENT, 3) == 1);
+    }
+}
+
+static void test_two_couriers_and_traffic(void)        /* the second one arrives when many other messages have passed */
+{
+    int first = 0, again = 0;
+    for (uint32_t s = 1; s <= 6; s++) {
+        setup(s, US);
+        sim_add(0, 0, NODE, 1, 0, 1); sim_add(20 * R_, 0, NODE, 2, 0, 1); sim_add(20 * R_, R_ / 2, NODE, 2, 0, 1);
+        sim_add(R_ / 2, 0, COURIER, 1, 2, 1); sim_add(0, R_ / 2, COURIER, 1, 2, 1);
+        sim_step(30000);
+        sim_send_courier(0, 1, 2, (const uint8_t *)"custody", 7);
+        sim_step(15000);
+        sim_move(3, 20 * R_, R_);
+        sim_step(60000);
+        first += messages(1, "custody", NULL) == 1;
+        for (int i = 0; i < 60; i++) { text(2, 1, "x", ARISR_SEND_RELIABLE); sim_step(2000); }
+        int before = sim_stat(1, 3);
+        sim_move(4, 20 * R_ + R_ / 2, R_);
+        sim_step(120000);
+        again += sim_stat(1, 3) - before;
+    }
+    CHECK(first == 6);
+    CHECK(again == 0);
+}
+
+static void test_one_way_link(void)            /* A hears D, D does not hear A: B must do it, and not after three useless attempts each time */
+{
+    int took[160], n = 0;
+    for (uint32_t s = 1; s <= 8; s++) {
+        setup(s, US);
+        int r = sim_range_m();
+        sim_add(0, 0, NODE, 1, 0, 1); sim_add(r * 45 / 100, r / 4, NODE, 1, 0, 1); sim_add(r * 62 / 100, 0, NODE, 1, 0, 1);
+        sim_deafen(0, 2);
+        sim_step(60000);
+        for (int m = 0; m < 20; m++) {
+            int had = sim_stat(2, 3), t0 = sim_now();
+            text(0, 2, "y", ARISR_SEND_RELIABLE);
+            for (int k = 0; k < 600 && sim_stat(2, 3) == had; k++) sim_step(20);
+            CHECK(sim_stat(2, 3) == had + 1);
+            took[n++] = sim_now() - t0;
+            sim_step(12000);
+        }
+    }
+    qsort(took, (size_t)n, sizeof *took, by_time);
+    printf("     half in %d ms, nine of ten in %d ms\n", took[n / 2], took[n * 9 / 10]);
+    CHECK(took[n / 2] < 400);
+}
+
+static void test_group_cannot_speak(void)
+{
+    arisr_net_t net;
+    uint8_t b[ARISR_MTU];
+    arisr_frame_t f = { .opt = ARISR_OPT_DATA, .ttl = 7, .counter = 5, .payload = (const uint8_t *)"hi", .len = 2 }, g;
+    arisr_net_init(&net, (const uint8_t *)"ARIS", (const uint8_t *)"0123456789abcdef");
+    memset(f.dest, 0xFF, 6);
+    f.origin[5] = 1;
+    for (int group = 0; group < 2; group++) {
+        f.origin[0] = (uint8_t)(2 | group);
+        size_t l = arisr_frame_encode(&net, &f, b, sizeof b);
+        CHECK(l > 0);
+        CHECK((arisr_frame_peek(&net, b, l, &g) == kARISR_OK) == !group);
+        CHECK((arisr_frame_decode(&net, b, l, &g) == kARISR_OK) == !group);
+    }
+}
+
+static void test_silent_neighbour_is_told(void)
+{
+    setup(3, US);
+    sim_add(0, 0, NODE, 1, 0, 1); sim_add(R_, 0, NODE, 1, 0, 1);
+    sim_step(60000);
+    int before = count_evt(ARISR_EVT_ROUTE, 0);
+    CHECK(sim_route_next(0, 1) == 1);
+    sim_power(1, 0);
+    sim_step(120000);
+    CHECK(sim_route_next(0, 1) < 0 && count_evt(ARISR_EVT_ROUTE, 0) == before + 1);     /* once */
+}
+
 int main(int argc, char **argv)
 {
     only = argc > 1 ? argv[1] : NULL;
@@ -1163,6 +1262,7 @@ int main(int argc, char **argv)
     RUN(test_duty_cycle); RUN(test_two_links); RUN(test_large_mesh); RUN(test_dense_duty);
     RUN(test_slow_radio); RUN(test_sent_means_arrived); RUN(test_courier_custody); RUN(test_quiet_month);
     RUN(test_dead_relay); RUN(test_restarted_node); RUN(test_dead_node_forgotten); RUN(test_message_to_relay); RUN(test_lost_confirmation);
+    RUN(test_abandoned_halves); RUN(test_two_couriers_and_traffic); RUN(test_one_way_link); RUN(test_group_cannot_speak); RUN(test_silent_neighbour_is_told);
     printf("%d checks, %d failures\n", checks, fails);
     return fails != 0;
 }
