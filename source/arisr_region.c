@@ -14,6 +14,7 @@ static const arisr_region_t regions[ARISR_REGIONS] = {
     { "AS923", 923200000u, 125000u, 7, 5, 13,   10, 400 },
     { "IN865", 865402500u, 125000u, 7, 5, 20, 1000,   0 },
     { "KR920", 922100000u, 125000u, 7, 5, 10, 1000,   0 },   /* listen before talk required */
+    { "EU869", 869525000u, 125000u, 9, 5, 27,  100,   0 },   /* EN 300 220 band 869.4-869.65: 500 mW ERP, 10 %. For orders from afar */
 };
 
 const arisr_region_t *arisr_region(uint8_t id)

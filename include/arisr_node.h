@@ -73,6 +73,15 @@ typedef struct {
     bool    is_public;         /* no key: clear text, only CRC */
 } arisr_net_cfg_t;
 
+/** How one network is carried through the air. */
+typedef struct {
+    uint8_t  sf, cr;
+    uint32_t bw_hz;
+    uint16_t duty_permille;    /* 0 or 1000 = unlimited */
+    const arisr_phy_t *phy;    /* NULL = LoRa with the sf, bw_hz and cr above */
+    bool     own_band;         /* only in link_b: another band by law, so its duty cycle is counted apart */
+} arisr_link_t;
+
 typedef struct {
     uint8_t  mac[6];
     arisr_role_t role;
@@ -86,6 +95,7 @@ typedef struct {
     uint32_t bw_hz;
     uint16_t duty_permille;    /* 0 or 1000 = unlimited */
     const arisr_phy_t *phy;    /* NULL = LoRa with the sf, bw_hz and cr above */
+    const arisr_link_t *link_b;/* NULL = both networks alike. If not, the second one has a radio of its own, with this. Must outlive the node */
 } arisr_node_cfg_t;
 
 typedef struct {
@@ -212,8 +222,8 @@ typedef struct {
     uint32_t hello_at[ARISR_MAX_NETS], hello_last[ARISR_MAX_NETS];
     bool     hello_urgent;
     uint8_t  hello_from, hello_rounds;                 /* next route to announce; beacons to announce them all */
-    uint32_t hello_gap;        /* least time between beacons allowed by the duty cycle */
-    uint32_t duty_us, duty_at, hold_until;
+    uint32_t hello_gap[ARISR_MAX_NETS];                /* least time between beacons allowed by the duty cycle */
+    uint32_t duty_us[2], duty_at[2], hold_until[2];    /* of each band; of each radio */
     arisr_stats_t stats;
 } arisr_node_t;
 
