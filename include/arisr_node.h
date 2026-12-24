@@ -158,6 +158,7 @@ typedef struct {
 
 typedef struct {
     bool     used, courier, ack_req, urgent, broadcast;
+    bool     avoid;            /* the next hop did not take it: the next attempt is a flood */
     bool     no_rtt;           /* the destination had to ask first: its answer says nothing about the path */
     uint8_t  state, net, id, seq, n_dest, attempt, acked;
     uint8_t  dest[ARISR_MAX_DESTS][6];

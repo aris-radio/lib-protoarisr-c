@@ -996,6 +996,162 @@ static void test_quiet_month(void)     /* times are compared with a sign: what i
     }
 }
 
+/* ---- a network that heals ------------------------------------------------------- */
+
+/* The mesh of the web: A-C-D-H-G, with other ways by B, E and F */
+static void web_mesh(uint32_t seed)
+{
+    static const int xy[8][3] = { { 0, 50, NODE }, { 62, 5, RELAY }, { 62, 95, NODE }, { 124, 45, RELAY }, { 130, 115, NODE }, { 186, 2, NODE }, { 245, 50, NODE }, { 195, 95, RELAY } };
+    sim_reset(seed, 7, ARISR_EU868, 290, 10000);
+    int u = sim_range_m();
+    for (int i = 0; i < 8; i++) sim_add(xy[i][0] * u / 100, xy[i][1] * u / 100, xy[i][2], 1, 0, 1);
+    sim_step(60000);
+}
+
+static int by_time(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
+
+static void test_dead_relay(void)      /* a relay of the route dies just before a message: how long until the origin knows that it arrived */
+{
+    for (int hop = 0; hop < 2; hop++) {
+        int took[40], runs = 0, acked = 0;
+        for (uint32_t s = 1; s <= 40; s++) {
+            web_mesh(s);
+            int first = sim_route_next(0, 6), second = first < 0 || first == 6 ? -1 : sim_route_next(first, 6), dead = hop ? second : first;
+            if (dead < 0 || dead == 6) continue;
+            sim_power(dead, 0);
+            sim_step(1000);
+            text(0, 6, "still there?", ARISR_SEND_RELIABLE);
+            int t0 = sim_now(), ok = 0;
+            for (int k = 0; k < 600 && !ok; k++) { sim_step(100); ok = count_evt(ARISR_EVT_SENT, 0); }
+            acked += ok != 0;
+            took[runs++] = sim_now() - t0;
+        }
+        qsort(took, (size_t)runs, sizeof *took, by_time);
+        printf("     relay %d dead: %d of %d confirmed, half of them in %d ms\n", hop + 1, acked, runs, took[runs / 2]);
+        CHECK(runs >= 15 && acked == runs && took[runs / 2] < 9500);
+    }
+}
+
+static void test_restarted_node(void)  /* its sequence begins again: neither its neighbours nor the others may take it for old news */
+{
+    int worst = 0;
+    for (uint32_t s = 1; s <= 10; s++) {
+        setup(s, US);
+        for (int i = 0; i < 3; i++) sim_add(i * R_, 0, NODE, 1, 0, 1);
+        sim_step(300000);
+        sim_power(2, 0);
+        sim_step(200);
+        sim_power(2, 1);
+        int without = 0;
+        for (int k = 0; k < 1500; k++) { sim_step(100); without += sim_route_next(0, 2) < 0 || sim_route_next(1, 2) != 2; }
+        if (without > worst) worst = without;
+    }
+    printf("     at most %d ms without a route\n", worst * 100);
+    CHECK(worst < 150);
+}
+
+static void test_dead_node_forgotten(void)     /* its neighbours must not keep it alive by telling each other */
+{
+    int worst = 0, loops = 0;
+    for (uint32_t s = 1; s <= 10; s++) {
+        setup(s, US);
+        for (int i = 0; i < 4; i++) sim_add((i % 2) * R_, (i / 2) * R_, NODE, 1, 0, 1);
+        sim_add(2 * R_, 0, NODE, 1, 0, 1);
+        sim_step(120000);
+        sim_power(4, 0);
+        int last = 0;
+        for (int k = 0; k < 3000; k++) {
+            sim_step(100);
+            for (int i = 0; i < 4; i++) {
+                int x = sim_route_next(i, 4);
+                if (x < 0) continue;
+                last = k;
+                loops += x < 4 && sim_route_next(x, 4) == i;
+            }
+        }
+        if (last > worst) worst = last;
+    }
+    printf("     forgotten after %d ms at most, loops seen: %d\n", worst * 100, loops);
+    CHECK(worst < 900);
+    CHECK(loops == 0);
+}
+
+static void test_message_to_relay(void)        /* a relay does not acknowledge its users: it is not a broken link */
+{
+    int lost = 0;
+    for (uint32_t s = 1; s <= 10; s++) {
+        setup(s, US);
+        sim_add(0, 0, NODE, 1, 0, 1);
+        sim_add(R_, 0, RELAY, 1, 0, 1);
+        sim_add(2 * R_, 0, NODE, 1, 0, 1);
+        sim_step(60000);
+        text(0, 1, "to a relay", ARISR_SEND_RELIABLE);
+        for (int k = 0; k < 300; k++) { sim_step(100); lost += sim_route_next(0, 2) < 0; }
+        CHECK(count_evt(ARISR_EVT_FAILED, 0) == 1);
+    }
+    CHECK(lost == 0);
+}
+
+static bool same_mac(const uint8_t *a, const uint8_t *b) { return !memcmp(a, b, 6); }
+static struct { uint8_t b[8][ARISR_MTU]; size_t len[8]; int n; } wire;
+static bool wire_send(void *x, uint8_t net, const uint8_t *b, size_t l)
+{
+    (void)x; (void)net;
+    if (wire.n < 8) { memcpy(wire.b[wire.n], b, l); wire.len[wire.n] = l; }
+    wire.n++;
+    return true;
+}
+static void wire_run(arisr_node_t *n, uint32_t *now, uint32_t ms)
+{
+    for (uint32_t end = *now + ms; *now < end; *now += 5) { int k = wire.n; arisr_node_poll(n, *now); if (wire.n > k) arisr_node_tx_done(n, *now + 1); }
+}
+
+static void test_lost_confirmation(void)       /* the previous hop repeats because it did not hear us: it has to be told, and only it */
+{
+    static arisr_node_t n;
+    const arisr_ops_t ops = { .radio_send = wire_send, .random = quiet_rnd, .reserve_counters = quiet_keep, .on_message = two_message };
+    const uint8_t me[6] = { 2, 1, 1, 1, 1, 1 }, a[6] = { 2, 9, 9, 9, 9, 1 }, z[6] = { 2, 9, 9, 9, 9, 2 };
+    arisr_node_cfg_t c = { .role = ARISR_ROLE_NODE, .relay = true, .n_nets = 1, .sf = 7, .cr = 5, .bw_hz = 125000, .hello_ms = 3600000 };
+    memcpy(c.mac, me, 6);
+    c.nets[0].id[0] = 0xA1; c.nets[0].key[3] = 7;
+    for (int last = 0; last < 2; last++) {                          /* 0 = we forward it, 1 = it is for us */
+        uint32_t now = 1000;
+        uint8_t b[ARISR_MTU], copy[ARISR_MTU];
+        CHECK(arisr_node_init(&n, &c, &ops, NULL, 1000, now) == kARISR_OK);
+        for (int i = 0; i < 2; i++) {                               /* two neighbours */
+            const uint8_t hello[13] = { 1, 0, 1, 2 };
+            arisr_frame_t h = { .opt = ARISR_OPT_HELLO, .ttl = 1, .counter = 2000, .payload = hello, .len = 13 };
+            memcpy(h.origin, i ? z : a, 6); memset(h.dest, 0xFF, 6);
+            size_t l = arisr_frame_encode(&n.nets[0], &h, b, sizeof b);
+            arisr_node_rx(&n, b, l, -50, 10, now);
+        }
+        wire_run(&n, &now, 60000);
+        arisr_frame_t f = { .opt = ARISR_OPT_DATA, .id = 9, .ttl = 7, .ack_req = true, .has_next = true, .counter = 2001, .payload = (const uint8_t *)"hi", .len = 2 }, g;
+        memcpy(f.origin, a, 6); memcpy(f.dest, last ? me : z, 6); memcpy(f.next, me, 6);
+        size_t l = arisr_frame_encode(&n.nets[0], &f, b, sizeof b);
+        memcpy(copy, b, l);
+        wire.n = 0;
+        arisr_node_rx(&n, b, l, -50, 10, now);
+        wire_run(&n, &now, 50);
+        CHECK(wire.n == 1);
+        if (!last) {                                                /* z passes on what we gave it: we have nothing left to do */
+            uint8_t on[ARISR_MTU];
+            size_t k = arisr_frame_forward(&n.nets[0], wire.b[0], wire.len[0], z, a, 5, on, sizeof on);
+            CHECK(k > 0);
+            arisr_node_rx(&n, on, k, -50, 10, now);
+            wire_run(&n, &now, 1000);
+            CHECK(wire.n == 1);
+        }
+        memcpy(b, copy, l);
+        arisr_node_rx(&n, b, l, -50, 10, now);
+        wire_run(&n, &now, 2000);
+        CHECK(wire.n == 2);
+        CHECK(arisr_frame_peek(&n.nets[0], wire.b[1], wire.len[1], &g) == kARISR_OK);
+        if (last) CHECK(g.opt == ARISR_OPT_ACK && same_mac(g.dest, a));
+        else CHECK(g.relayed && same_mac(g.relay, me) && g.ttl == 1 && !g.has_next && g.counter == 2001);
+    }
+}
+
 int main(int argc, char **argv)
 {
     only = argc > 1 ? argv[1] : NULL;
@@ -1006,6 +1162,7 @@ int main(int argc, char **argv)
     RUN(test_replay_ack); RUN(test_freshness_question); RUN(test_rekey); RUN(test_admin); RUN(test_other_radio); RUN(test_typed); RUN(test_reboot_nonce);
     RUN(test_duty_cycle); RUN(test_two_links); RUN(test_large_mesh); RUN(test_dense_duty);
     RUN(test_slow_radio); RUN(test_sent_means_arrived); RUN(test_courier_custody); RUN(test_quiet_month);
+    RUN(test_dead_relay); RUN(test_restarted_node); RUN(test_dead_node_forgotten); RUN(test_message_to_relay); RUN(test_lost_confirmation);
     printf("%d checks, %d failures\n", checks, fails);
     return fails != 0;
 }
