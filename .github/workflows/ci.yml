@@ -11,6 +11,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: make -C test -j4 check CC=${{ matrix.cc }} PEERS=${{ matrix.peers }}
+  conformance:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository    # not twice
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: lib-protoarisr-c }
+      - uses: actions/checkout@v4
+        with: { repository: aris-radio/documentation, path: documentation }
+      - name: The branch with the same name, if the documentation has it
+        env: { BRANCH: '${{ github.head_ref || github.ref_name }}' }
+        run: if git -C documentation fetch -q --depth 1 origin "refs/heads/$BRANCH"; then git -C documentation checkout -q FETCH_HEAD; fi
+      - run: make -C lib-protoarisr-c/test conformance
   arm:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository    # not twice
     runs-on: ubuntu-latest

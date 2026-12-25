@@ -143,6 +143,9 @@ static void test_tamper(void)
     arisr_net_init(&other, ID, k2);
     memcpy(b, out, n);
     CHECK(arisr_frame_decode(&other, b, n, &g) != kARISR_OK);
+    memcpy(b, out, n);
+    b[n] = 0;
+    CHECK(arisr_frame_decode(&net, b, n + 1, &g) != kARISR_OK);     /* the length must be exactly that of its fields */
     arisr_net_init(&other, ID, NULL);                                /* no downgrade to clear text */
     n = arisr_frame_encode(&other, &f, b, sizeof b);
     memcpy(b + 4, out + 4, 4);

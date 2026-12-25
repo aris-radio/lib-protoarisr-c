@@ -159,6 +159,7 @@ static ARISR_ERR parse_header(const arisr_net_t *net, const uint8_t *b, size_t l
 
     ARISR_ERR e = ARISR_proto_check_length(b, (ARISR_UINT32)len, &total);
     if (e != kARISR_OK) return e;
+    if (f->ver == ARISR_VER_3 && total != len) return kARISR_ERR_TRUNCATED;      /* neither less nor more */
 
     f->n_extra = (uint8_t)(l->c1 >> 20);
     f->opt     = (l->c1 >> 17) & 7;

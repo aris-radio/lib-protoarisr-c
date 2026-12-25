@@ -2,6 +2,7 @@
 #
 #   make -j check           every suite (v1 compatibility + v3), one process per test
 #   make check SAN=         without AddressSanitizer/UBSan
+#   make conformance        a node of this library in front of the examiner of the documentation (cloned next to this repository)
 #   make run                only the original v1 suite, verbose
 
 CC      ?= cc
@@ -16,7 +17,7 @@ LIB   := $(patsubst $(ROOT)/source/%.c,$(OUT)/%.o,$(wildcard $(ROOT)/source/*.c)
 HDRS  := $(wildcard $(ROOT)/include/*.h $(ROOT)/sim/*.h *.h)
 TESTS := $(shell sed -n 's/^static void test_\([a-z0-9_]*\)(void).*/\1/p' test_v3.c)
 
-.PHONY: all check run clean v1 $(TESTS)
+.PHONY: all check run clean v1 conformance $(TESTS)
 all: $(OUT)/test_v1 $(OUT)/test_v3
 
 check: v1 $(TESTS)
@@ -31,9 +32,17 @@ $(TESTS): $(OUT)/test_v3
 run: $(OUT)/test_v1
 	$<
 
+DOCS ?= $(ROOT)/../documentation
+conformance: $(OUT)/conformance_device
+	python3 $(DOCS)/conformance/conformance.py --speed 10 -- $< 10
+	python3 $(DOCS)/conformance/conformance.py --speed 10 -- $< 10 norelay
+
 $(OUT)/test_v1: $(LIB) $(OUT)/main.o
 	$(CC) $(CFLAGS) $^ -o $@
 $(OUT)/test_v3: $(LIB) $(OUT)/arisr_sim.o $(OUT)/test_v3.o
+	$(CC) $(CFLAGS) $^ -o $@
+
+$(OUT)/conformance_device: $(LIB) $(OUT)/conformance_device.o
 	$(CC) $(CFLAGS) $^ -o $@
 
 $(OUT)/%.o: $(ROOT)/source/%.c $(HDRS) | $(OUT)

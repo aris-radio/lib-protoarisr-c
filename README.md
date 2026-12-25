@@ -32,6 +32,7 @@ your radio receives.
 
 ```bash
 make -j test        # needs only a C compiler
+make -C test conformance     # in front of the examiner of the standard, with the repository documentation next to this one
 ```
 
 ## Any radio
